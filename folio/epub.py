@@ -15,12 +15,17 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .config import BOOKS_DIR
+from .config import BOOKS_DIR, validate_book_id
 from .db import build_fts_query, get_db, index_book_chapters_fts
 
 _RESOURCE_CACHE_LOCK = threading.Lock()
 _RESOURCE_CACHE: "OrderedDict[Tuple[str, str], Tuple[bytes, str]]" = OrderedDict()
 _RESOURCE_CACHE_MAX = 128
+
+_ZIP_CACHE_LOCK = threading.Lock()
+# Maps book_id -> (ZipFile, lookup_dict, mtime_ns, per_zip_lock)
+_ZIP_CACHE: "OrderedDict[str, Tuple[zipfile.ZipFile, Dict[str, str], int, threading.Lock]]" = OrderedDict()
+_ZIP_CACHE_MAX = 8
 
 _SELF_CLOSING_RE = re.compile(
     r"<(a|span|div|p|sup|sub|em|i|b|strong|small|label)((?:\s+[^<>\"']*(?:\"[^\"]*\"|'[^']*'))*)\s*/>",
@@ -82,6 +87,61 @@ def invalidate_epub_cache(book_id: Optional[str] = None):
         else:
             for k in [k for k in _RESOURCE_CACHE if k[0] == book_id]:
                 _RESOURCE_CACHE.pop(k, None)
+    with _ZIP_CACHE_LOCK:
+        if book_id is None:
+            handles = list(_ZIP_CACHE.values())
+            _ZIP_CACHE.clear()
+        else:
+            entry = _ZIP_CACHE.pop(book_id, None)
+            handles = [entry] if entry is not None else []
+    for zf, _, _, zlock in handles:
+        with zlock:
+            try:
+                zf.close()
+            except Exception:
+                pass
+
+
+def _get_cached_zip(book_id: str, epub_path: Path) -> Optional[Tuple[zipfile.ZipFile, Dict[str, str], threading.Lock]]:
+    try:
+        mtime_ns = epub_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    with _ZIP_CACHE_LOCK:
+        entry = _ZIP_CACHE.get(book_id)
+        if entry is not None:
+            zf, lookup, cached_mtime, zlock = entry
+            if cached_mtime == mtime_ns:
+                _ZIP_CACHE.move_to_end(book_id)
+                return zf, lookup, zlock
+            _ZIP_CACHE.pop(book_id, None)
+            with zlock:
+                try:
+                    zf.close()
+                except Exception:
+                    pass
+
+    try:
+        zf = zipfile.ZipFile(epub_path, "r")
+        lookup = _build_zip_lookup(zf)
+        zlock = threading.Lock()
+    except Exception:
+        return None
+
+    evicted = None
+    with _ZIP_CACHE_LOCK:
+        _ZIP_CACHE[book_id] = (zf, lookup, mtime_ns, zlock)
+        _ZIP_CACHE.move_to_end(book_id)
+        if len(_ZIP_CACHE) > _ZIP_CACHE_MAX:
+            _, evicted = _ZIP_CACHE.popitem(last=False)
+    if evicted is not None:
+        ezf, _, _, elock = evicted
+        with elock:
+            try:
+                ezf.close()
+            except Exception:
+                pass
+    return zf, lookup, zlock
 
 
 def read_epub_resource(book_id: str, rel_path: str) -> Optional[Tuple[bytes, str]]:
@@ -89,6 +149,11 @@ def read_epub_resource(book_id: str, rel_path: str) -> Optional[Tuple[bytes, str
     Reads an EPUB resource directly from book.epub (no extracted/ directory needed),
     normalizes self-closing XHTML tags once for HTML/XHTML, and caches in an LRU.
     """
+    try:
+        book_id = validate_book_id(book_id)
+    except ValueError:
+        return None
+
     norm_path = _normalize_zip_rel_path(rel_path)
     if not norm_path:
         return None
@@ -100,21 +165,29 @@ def read_epub_resource(book_id: str, rel_path: str) -> Optional[Tuple[bytes, str
             _RESOURCE_CACHE.move_to_end(cache_key)
             return cached
 
-    epub_path = BOOKS_DIR / book_id / "book.epub"
+    books_root = BOOKS_DIR.resolve()
+    book_dir = (BOOKS_DIR / book_id).resolve()
+    if not book_dir.is_relative_to(books_root):
+        return None
+
+    epub_path = book_dir / "book.epub"
     raw: Optional[bytes] = None
     if epub_path.is_file():
-        try:
-            with zipfile.ZipFile(epub_path, "r") as zf:
-                lookup = _build_zip_lookup(zf)
-                entry_name = lookup.get(norm_path) or lookup.get(urllib.parse.unquote(norm_path))
-                if entry_name:
-                    raw = zf.read(entry_name)
-        except Exception:
-            raw = None
+        cached_zip = _get_cached_zip(book_id, epub_path)
+        if cached_zip is not None:
+            zf, lookup, zlock = cached_zip
+            entry_name = lookup.get(norm_path) or lookup.get(urllib.parse.unquote(norm_path))
+            if entry_name:
+                try:
+                    with zlock:
+                        raw = zf.read(entry_name)
+                except Exception:
+                    invalidate_epub_cache(book_id)
+                    raw = None
 
     # Fallback to legacy extracted/ if book.epub is absent
     if raw is None:
-        extract_root = (BOOKS_DIR / book_id / "extracted").resolve()
+        extract_root = (book_dir / "extracted").resolve()
         target_file = (extract_root / norm_path).resolve()
         if target_file.is_relative_to(extract_root) and target_file.is_file():
             raw = target_file.read_bytes()

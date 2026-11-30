@@ -254,16 +254,25 @@ def _is_usable_title(t: str) -> bool:
     return True
 
 
+_CROSSREF_CLIENT: Optional[httpx.Client] = None
+
+
 def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
     """Queries CrossRef REST API for authoritative (title, author, publisher) from a DOI."""
+    global _CROSSREF_CLIENT
     clean_doi = doi.rstrip(".,;:) ]")
     url = f"https://api.crossref.org/works/{urllib.parse.quote(clean_doi, safe='')}"
     try:
-        with httpx.Client(timeout=8.0, headers={"User-Agent": "FolioReader/1.0 (mailto:folio@local)"}) as client:
-            resp = client.get(url)
-            if resp.status_code != 200:
-                return "", "", ""
-            msg = (resp.json() or {}).get("message") or {}
+        if _CROSSREF_CLIENT is None or _CROSSREF_CLIENT.is_closed:
+            _CROSSREF_CLIENT = httpx.Client(
+                timeout=8.0,
+                headers={"User-Agent": "FolioReader/1.0 (mailto:folio@local)"},
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        resp = _CROSSREF_CLIENT.get(url)
+        if resp.status_code != 200:
+            return "", "", ""
+        msg = (resp.json() or {}).get("message") or {}
     except Exception:
         return "", "", ""
 

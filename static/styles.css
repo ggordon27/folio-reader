@@ -14,6 +14,19 @@
   --gemini-soft: rgba(91, 68, 146, 0.1);
   --shadow-sm: 0 2px 6px rgba(44, 36, 27, 0.06);
   --shadow-lg: 0 12px 32px rgba(44, 36, 27, 0.16);
+  --hl-text: #1e293b;
+  --hl-yellow-bg: #fef08a;
+  --hl-yellow-border: #ca8a04;
+  --hl-green-bg: #bbf7d0;
+  --hl-green-border: #16a34a;
+  --hl-blue-bg: #bfdbfe;
+  --hl-blue-border: #2563eb;
+  --hl-red-bg: #fecaca;
+  --hl-red-border: #dc2626;
+  --hl-grey-bg: #e5e7eb;
+  --hl-grey-border: #4b5563;
+  --hl-pink-bg: #fbcfe8;
+  --hl-pink-border: #db2777;
 }
 
 [data-theme="light"] {
@@ -31,6 +44,19 @@
   --gemini-soft: rgba(109, 40, 217, 0.08);
   --shadow-sm: 0 1px 4px rgba(15, 23, 42, 0.06);
   --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.14);
+  --hl-text: #0f172a;
+  --hl-yellow-bg: #fef08a;
+  --hl-yellow-border: #ca8a04;
+  --hl-green-bg: #bbf7d0;
+  --hl-green-border: #16a34a;
+  --hl-blue-bg: #bfdbfe;
+  --hl-blue-border: #2563eb;
+  --hl-red-bg: #fecaca;
+  --hl-red-border: #dc2626;
+  --hl-grey-bg: #e5e7eb;
+  --hl-grey-border: #4b5563;
+  --hl-pink-bg: #fbcfe8;
+  --hl-pink-border: #db2777;
 }
 
 [data-theme="dark"] {
@@ -48,6 +74,19 @@
   --gemini-soft: rgba(167, 139, 250, 0.14);
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.3);
   --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55);
+  --hl-text: #f3f4f6;
+  --hl-yellow-bg: rgba(250, 204, 21, 0.28);
+  --hl-yellow-border: #eab308;
+  --hl-green-bg: rgba(34, 197, 94, 0.26);
+  --hl-green-border: #22c55e;
+  --hl-blue-bg: rgba(59, 130, 246, 0.30);
+  --hl-blue-border: #60a5fa;
+  --hl-red-bg: rgba(239, 68, 68, 0.28);
+  --hl-red-border: #f87171;
+  --hl-grey-bg: rgba(156, 163, 175, 0.26);
+  --hl-grey-border: #9ca3af;
+  --hl-pink-bg: rgba(244, 114, 182, 0.28);
+  --hl-pink-border: #f472b6;
 }
 
 * {
@@ -821,16 +860,20 @@ body {
 /* FLOATING SELECTION POPOVER */
 .selection-popover {
   position: absolute;
-  top: 14px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 40;
+  max-width: calc(100% - 16px);
+  z-index: 46;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 10px;
   padding: 6px 10px;
   box-shadow: var(--shadow-lg);
   animation: popIn 0.14s ease-out;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
 }
 
 @keyframes popIn {
@@ -844,15 +887,30 @@ body {
   }
 }
 
+@keyframes popInPinned {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 .popover-row {
   display: flex;
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .highlight-swatches {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 5px;
 }
 
@@ -1213,15 +1271,15 @@ body {
   border-radius: 5px;
   margin-bottom: 6px;
   line-height: 1.4;
-  color: #1e293b;
+  color: var(--hl-text);
 }
 
-.ann-quote.color-yellow { background: #fef08a; border-left: 3px solid #ca8a04; }
-.ann-quote.color-green  { background: #bbf7d0; border-left: 3px solid #16a34a; }
-.ann-quote.color-blue   { background: #bfdbfe; border-left: 3px solid #2563eb; }
-.ann-quote.color-red    { background: #fecaca; border-left: 3px solid #dc2626; }
-.ann-quote.color-grey   { background: #e5e7eb; border-left: 3px solid #4b5563; }
-.ann-quote.color-pink   { background: #fbcfe8; border-left: 3px solid #db2777; }
+.ann-quote.color-yellow { background: var(--hl-yellow-bg); border-left: 3px solid var(--hl-yellow-border); }
+.ann-quote.color-green  { background: var(--hl-green-bg); border-left: 3px solid var(--hl-green-border); }
+.ann-quote.color-blue   { background: var(--hl-blue-bg); border-left: 3px solid var(--hl-blue-border); }
+.ann-quote.color-red    { background: var(--hl-red-bg); border-left: 3px solid var(--hl-red-border); }
+.ann-quote.color-grey   { background: var(--hl-grey-bg); border-left: 3px solid var(--hl-grey-border); }
+.ann-quote.color-pink   { background: var(--hl-pink-bg); border-left: 3px solid var(--hl-pink-border); }
 
 /* CATEGORY FILTER & GROUPING */
 .ann-filter-toolbar {
@@ -2118,6 +2176,52 @@ body.focus-mode .exit-focus-btn {
   }
 }
 
+/* Touch / Android Tablet: Pin selection toolbar cleanly across top of reading pane */
+@media (pointer: coarse), (max-width: 900px) {
+  .selection-popover {
+    top: 6px;
+    left: 8px;
+    right: 8px;
+    transform: none;
+    max-width: none;
+    width: auto;
+    padding: 8px 10px;
+    border-width: 1.5px;
+    border-color: var(--accent);
+    animation: popInPinned 0.14s ease-out;
+  }
+  .selection-popover .swatch-pill {
+    min-height: 36px;
+    padding: 6px 11px;
+    font-size: 12px;
+    touch-action: manipulation;
+  }
+  .selection-popover .popover-btn {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    touch-action: manipulation;
+  }
+  .selection-popover .popover-divider {
+    display: none;
+  }
+  .highlight-mini-toolbar {
+    padding: 8px 12px;
+    gap: 8px;
+    max-width: calc(100% - 16px);
+    flex-wrap: wrap;
+    touch-action: manipulation;
+  }
+  .highlight-mini-toolbar .swatch-dot {
+    width: 22px;
+    height: 22px;
+  }
+  .highlight-mini-toolbar .popover-btn {
+    min-height: 32px;
+    padding: 5px 9px;
+  }
+}
+
 /* --- Command Palette (Cmd/Ctrl+K) --- */
 .cmd-palette-card {
   width: min(620px, 92vw);
@@ -2466,6 +2570,7 @@ body.focus-mode .exit-focus-btn {
 
 .pdf-page-slot {
   position: relative;
+  isolation: isolate;
   background: #ffffff;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
   border-radius: 3px;
@@ -2485,38 +2590,70 @@ body.focus-mode .exit-focus-btn {
   display: block;
 }
 
+/* No z-index here so .pdf-highlight-layer does NOT create a stacking context —
+   that lets .pdf-hl-group blend directly against .pdf-page-canvas via mix-blend-mode! */
 .pdf-highlight-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 1;
+}
+
+.pdf-hl-group {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  opacity: 0.30;
+}
+
+.pdf-hl-group.hl-yellow {
+  opacity: 0.38;
+}
+
+[data-theme="dark"] .pdf-hl-group {
+  mix-blend-mode: screen;
+  opacity: 0.34;
 }
 
 .pdf-hl-rect {
   position: absolute;
   border-radius: 2px;
-  mix-blend-mode: multiply;
+  mix-blend-mode: normal;
   pointer-events: none;
 }
 
-[data-theme="dark"] .pdf-hl-rect {
-  mix-blend-mode: screen;
+.pdf-hl-group .pdf-hl-rect.hl-blue {
+  background: rgb(59, 130, 246);
+}
+.pdf-hl-group .pdf-hl-rect.hl-yellow {
+  background: rgb(250, 204, 21);
+}
+.pdf-hl-group .pdf-hl-rect.hl-red {
+  background: rgb(239, 68, 68);
+}
+.pdf-hl-group .pdf-hl-rect.hl-green {
+  background: rgb(34, 197, 94);
+}
+.pdf-hl-group .pdf-hl-rect.hl-grey {
+  background: rgb(107, 114, 128);
+}
+.pdf-hl-group .pdf-hl-rect.hl-pink {
+  background: rgb(236, 72, 153);
 }
 
-.pdf-hl-rect.hl-blue {
-  background: rgba(59, 130, 246, 0.28);
+.pdf-hl-pulse {
+  position: absolute;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.42);
+  outline: 2px solid #d97706;
+  pointer-events: none;
+  animation: pdfPulseFade 2.6s ease-out forwards;
 }
-.pdf-hl-rect.hl-yellow {
-  background: rgba(250, 204, 21, 0.36);
-}
-.pdf-hl-rect.hl-red {
-  background: rgba(239, 68, 68, 0.28);
-}
-.pdf-hl-rect.hl-green {
-  background: rgba(34, 197, 94, 0.28);
-}
-.pdf-hl-rect.hl-grey {
-  background: rgba(107, 114, 128, 0.28);
+
+@keyframes pdfPulseFade {
+  0% { opacity: 1; }
+  70% { opacity: 0.9; }
+  100% { opacity: 0; }
 }
 
 .pdf-page-slot .textLayer {
@@ -2565,27 +2702,6 @@ body.focus-mode .exit-focus-btn {
   top: 0;
 }
 
-.pdf-page-slot .textLayer span.folio-pdf-hl {
-  border-radius: 2px;
-  mix-blend-mode: multiply;
-}
-
-.pdf-page-slot .textLayer span.folio-pdf-hl.hl-blue {
-  background: rgba(59, 130, 246, 0.28);
-}
-.pdf-page-slot .textLayer span.folio-pdf-hl.hl-yellow {
-  background: rgba(250, 204, 21, 0.36);
-}
-.pdf-page-slot .textLayer span.folio-pdf-hl.hl-red {
-  background: rgba(239, 68, 68, 0.28);
-}
-.pdf-page-slot .textLayer span.folio-pdf-hl.hl-green {
-  background: rgba(34, 197, 94, 0.28);
-}
-.pdf-page-slot .textLayer span.folio-pdf-hl.hl-grey {
-  background: rgba(107, 114, 128, 0.28);
-}
-
 .pdf-page-badge {
   position: absolute;
   bottom: 8px;
@@ -2598,6 +2714,7 @@ body.focus-mode .exit-focus-btn {
   color: #fff;
   pointer-events: none;
   user-select: none;
+  z-index: 3;
 }
 
 /* Uncompiled Chapter-Only Books Modal */

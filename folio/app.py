@@ -2,30 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
+import threading
+import time
 import traceback
 import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import FastAPI, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
 from .auth import get_active_passcode, is_request_authenticated, make_session_token
-from .config import BOOKS_DIR, DATA_DIR, GDRIVE_BIN, HIGHLIGHT_SCHEMA, STATIC_DIR
+from .config import BOOKS_DIR, DATA_DIR, GDRIVE_BIN, HIGHLIGHT_SCHEMA, STATIC_DIR, validate_book_id
 from .db import (
-    compute_progress_summary,
     delete_annotation_fts,
     get_db,
+    get_progress_summary_for_book,
     get_setting,
     init_db,
+    parse_pdf_page_number,
     resolve_gemini_api_key,
     set_setting,
     upsert_annotation_fts,
@@ -73,8 +78,29 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+class SelectiveGZipMiddleware:
+    """
+    Wraps Starlette's GZipMiddleware but bypasses paths that must never be buffered or recompressed:
+    - /pdf/* (already compressed PDFs; gzip breaks HTTP 206 byte-range progressive loading in PDF.js)
+    - /api/books/*/gemini/stream (SSE streams must flush chunks immediately without gzip buffering)
+    - /api/books/*/cover (already compressed JPEG/PNG/WebP thumbnails)
+    """
+
+    def __init__(self, app_inner, minimum_size: int = 512):
+        self.app_inner = app_inner
+        self.gzip = GZipMiddleware(app_inner, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if path.startswith("/pdf/") or path.endswith("/gemini/stream") or path.endswith("/cover"):
+                await self.app_inner(scope, receive, send)
+                return
+        await self.gzip(scope, receive, send)
+
+
 app = FastAPI(title="Folio EPUB Reader", docs_url=None, redoc_url=None, lifespan=lifespan)
-app.add_middleware(GZipMiddleware, minimum_size=512)
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=512)
 
 _PUBLIC_PATHS = {
     "/api/auth/status",
@@ -82,6 +108,58 @@ _PUBLIC_PATHS = {
     "/api/auth/logout",
     "/api/drive/oauth/callback",
 }
+
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAILURES: Dict[str, List[float]] = {}
+_LOGIN_WINDOW_SECS = 900.0
+_LOGIN_MAX_FAILS = 10
+
+
+def _client_ip(request: Request) -> str:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto == "https"
+
+
+def _check_login_rate_limit(ip: str) -> bool:
+    now = time.time()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAILURES.get(ip, []) if now - t < _LOGIN_WINDOW_SECS]
+        _LOGIN_FAILURES[ip] = stamps
+        return len(stamps) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(ip: str):
+    now = time.time()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAILURES.get(ip, []) if now - t < _LOGIN_WINDOW_SECS]
+        stamps.append(now)
+        _LOGIN_FAILURES[ip] = stamps
+
+
+def _clear_login_failures(ip: str):
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAILURES.pop(ip, None)
+
+
+def _content_disposition_attachment(fname: str) -> str:
+    clean = re.sub(r'[\r\n"]+', "_", str(fname or "export")).strip() or "export"
+    ascii_fallback = clean.encode("ascii", "ignore").decode("ascii").strip() or "export"
+    utf8_encoded = urllib.parse.quote(clean, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"
+
+
+def _require_valid_book_id(book_id: str) -> str:
+    try:
+        return validate_book_id(book_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.middleware("http")
@@ -96,6 +174,12 @@ async def auth_and_error_middleware(request: Request, call_next):
                     headers={"Cache-Control": "no-store"},
                 )
         return await call_next(request)
+    except HTTPException as exc:
+        return JSONResponse(
+            {"error": str(exc.detail), "code": "ERROR"},
+            status_code=exc.status_code,
+            headers={"Cache-Control": "no-store"},
+        )
     except Exception as exc:
         traceback.print_exc()
         return JSONResponse(
@@ -115,7 +199,13 @@ async def _read_json_body(request: Request) -> Dict[str, Any]:
     raw = await request.body()
     if not raw:
         return {}
-    return json.loads(raw.decode("utf-8"))
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="JSON request body must be an object")
+    return parsed
 
 
 # --- Auth Endpoints ---
@@ -133,12 +223,21 @@ def api_auth_status(request: Request):
 
 
 @app.post("/api/auth/login")
-async def api_auth_login(request: Request):
-    body = await _read_json_body(request)
-    entered = str(body.get("passcode") or "").strip()
+def api_auth_login(request: Request, body: Optional[Dict[str, Any]] = Body(default=None)):
+    ip = _client_ip(request)
+    if _check_login_rate_limit(ip):
+        return JSONResponse(
+            {"error": "Too many failed attempts. Try again in 15 minutes.", "code": "RATE_LIMITED"},
+            status_code=429,
+            headers={"Cache-Control": "no-store"},
+        )
+    data = body or {}
+    entered = str(data.get("passcode") or "").strip()
     expected = get_active_passcode()
     if expected and not hmac.compare_digest(entered, expected):
+        _record_login_failure(ip)
         return JSONResponse({"error": "Incorrect passcode", "code": "INVALID_PASSCODE"}, status_code=401)
+    _clear_login_failures(ip)
     resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
     if expected:
         tok = make_session_token(expected)
@@ -148,15 +247,24 @@ async def api_auth_login(request: Request):
             path="/",
             max_age=30 * 86400,
             httponly=True,
+            secure=_is_https_request(request),
             samesite="lax",
         )
     return resp
 
 
 @app.post("/api/auth/logout")
-def api_auth_logout():
+def api_auth_logout(request: Request):
     resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
-    resp.set_cookie(key="folio_session", value="", path="/", max_age=0, httponly=True, samesite="lax")
+    resp.set_cookie(
+        key="folio_session",
+        value="",
+        path="/",
+        max_age=0,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
     return resp
 
 
@@ -169,6 +277,7 @@ def api_drive_oauth_start(request: Request):
     if not (cfg["client_id"] and cfg["client_secret"]):
         return JSONResponse({"error": "Set Google Client ID and Client Secret in Settings first.", "code": "ERROR"}, status_code=400)
     redirect_uri = f"{_base_url(request)}/api/drive/oauth/callback"
+    state_nonce = secrets.token_urlsafe(24)
     params = {
         "client_id": cfg["client_id"],
         "redirect_uri": redirect_uri,
@@ -176,16 +285,31 @@ def api_drive_oauth_start(request: Request):
         "scope": "https://www.googleapis.com/auth/drive",
         "access_type": "offline",
         "prompt": "consent",
+        "state": state_nonce,
     }
     auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
-    return {"auth_url": auth_url}
+    resp = JSONResponse({"auth_url": auth_url}, headers={"Cache-Control": "no-store"})
+    resp.set_cookie(
+        key="folio_oauth_state",
+        value=state_nonce,
+        path="/",
+        max_age=600,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
+    return resp
 
 
 @app.get("/api/drive/oauth/callback")
-def api_drive_oauth_callback(request: Request, code: str = ""):
+def api_drive_oauth_callback(request: Request, code: str = "", state: str = ""):
     code = code.strip()
+    state = state.strip()
+    expected_state = (request.cookies.get("folio_oauth_state") or "").strip()
     if not code:
         return JSONResponse({"error": "Missing OAuth code"}, status_code=400)
+    if not state or not expected_state or not hmac.compare_digest(state, expected_state):
+        return JSONResponse({"error": "Invalid or expired OAuth state. Please start Google Drive connection again."}, status_code=400)
     cfg = get_drive_oauth_config()
     redirect_uri = f"{_base_url(request)}/api/drive/oauth/callback"
     with httpx.Client(timeout=30.0) as client:
@@ -205,7 +329,17 @@ def api_drive_oauth_callback(request: Request, code: str = ""):
     if tok_data.get("refresh_token"):
         set_setting("google_refresh_token", tok_data["refresh_token"])
     set_drive_token_cache(tok_data.get("access_token", ""), float(tok_data.get("expires_in", 3500)))
-    return RedirectResponse(url="/?drive_connected=1", status_code=302)
+    redirect = RedirectResponse(url="/?drive_connected=1", status_code=302)
+    redirect.set_cookie(
+        key="folio_oauth_state",
+        value="",
+        path="/",
+        max_age=0,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
+    return redirect
 
 
 # --- Status, Settings & Cache ---
@@ -229,20 +363,20 @@ def api_status():
 
 
 @app.post("/api/settings")
-async def api_settings(request: Request):
-    body = await _read_json_body(request)
-    if "gemini_api_key" in body:
-        set_setting("gemini_api_key", str(body["gemini_api_key"]).strip())
-    if "gemini_model" in body and str(body["gemini_model"]).strip():
-        set_setting("gemini_model", str(body["gemini_model"]).strip())
-    if "google_client_id" in body:
-        set_setting("google_client_id", str(body["google_client_id"]).strip())
-    if "google_client_secret" in body and str(body["google_client_secret"]).strip():
-        set_setting("google_client_secret", str(body["google_client_secret"]).strip())
+def api_settings(request: Request, body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    if "gemini_api_key" in data:
+        set_setting("gemini_api_key", str(data["gemini_api_key"]).strip())
+    if "gemini_model" in data and str(data["gemini_model"]).strip():
+        set_setting("gemini_model", str(data["gemini_model"]).strip())
+    if "google_client_id" in data:
+        set_setting("google_client_id", str(data["google_client_id"]).strip())
+    if "google_client_secret" in data and str(data["google_client_secret"]).strip():
+        set_setting("google_client_secret", str(data["google_client_secret"]).strip())
 
     new_cookie = None
-    if "folio_passcode" in body and not os.environ.get("FOLIO_PASSCODE", "").strip():
-        new_pc = str(body["folio_passcode"]).strip()
+    if "folio_passcode" in data and not os.environ.get("FOLIO_PASSCODE", "").strip():
+        new_pc = str(data["folio_passcode"]).strip()
         set_setting("folio_passcode", new_pc)
         if new_pc:
             new_cookie = make_session_token(new_pc)
@@ -260,7 +394,15 @@ async def api_settings(request: Request):
         headers={"Cache-Control": "no-store"},
     )
     if new_cookie:
-        resp.set_cookie(key="folio_session", value=new_cookie, path="/", max_age=30 * 86400, httponly=True, samesite="lax")
+        resp.set_cookie(
+            key="folio_session",
+            value=new_cookie,
+            path="/",
+            max_age=30 * 86400,
+            httponly=True,
+            secure=_is_https_request(request),
+            samesite="lax",
+        )
     return resp
 
 
@@ -270,9 +412,9 @@ def api_cache_stats(days: int = Query(10)):
 
 
 @app.post("/api/cache/prune")
-async def api_cache_prune(request: Request):
-    body = await _read_json_body(request)
-    days = int(body.get("days", 10))
+def api_cache_prune(body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    days = int(data.get("days", 10))
     return prune_stale_epub_cache(days=days)
 
 
@@ -338,16 +480,19 @@ def api_hidden_books():
 
 @app.delete("/api/books/{book_id}")
 def api_hide_book(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     return hide_book(book_id)
 
 
 @app.post("/api/books/{book_id}/restore")
 def api_restore_book(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     return restore_hidden_book(book_id)
 
 
 @app.get("/api/books/{book_id}")
 def api_get_book(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     book = ensure_book_downloaded_and_parsed(book_id)
     conn = get_db()
     try:
@@ -389,11 +534,12 @@ def api_get_book(book_id: str):
 
 @app.get("/api/books/{book_id}/cover")
 def api_book_cover(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     cached_path = find_cached_cover(book_id)
     if cached_path:
         ctype, _ = mimetypes.guess_type(str(cached_path))
-        return Response(
-            content=cached_path.read_bytes(),
+        return FileResponse(
+            path=str(cached_path),
             media_type=ctype or "image/jpeg",
             headers={"Cache-Control": "private, max-age=604800"},
         )
@@ -431,6 +577,7 @@ def api_book_cover(book_id: str):
 
 @app.get("/api/books/{book_id}/search")
 def api_book_search(book_id: str, q: str = Query("")):
+    book_id = _require_valid_book_id(book_id)
     q = q.strip()
     if not q:
         return {"results": []}
@@ -440,21 +587,15 @@ def api_book_search(book_id: str, q: str = Query("")):
 
 
 @app.post("/api/books/{book_id}/progress")
-async def api_book_progress(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    ch_idx = int(body.get("chapter_index", 0))
-    scroll_pct = float(body.get("scroll_percent", 0.0))
+def api_book_progress(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    ch_idx = int(data.get("chapter_index", 0))
+    scroll_pct = float(data.get("scroll_percent", 0.0))
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db()
     try:
-        row = conn.execute("SELECT manifest_json FROM books WHERE id = ?", (book_id,)).fetchone()
-        manifest = None
-        if row and row["manifest_json"]:
-            try:
-                manifest = json.loads(row["manifest_json"])
-            except Exception:
-                manifest = None
-        ch_cnt, tot_words, ch_title, pct = compute_progress_summary(manifest, ch_idx, scroll_pct)
+        ch_cnt, tot_words, ch_title, pct = get_progress_summary_for_book(conn, book_id, ch_idx, scroll_pct)
         with conn:
             conn.execute(
                 """
@@ -473,9 +614,10 @@ async def api_book_progress(book_id: str, request: Request):
 
 
 @app.post("/api/books/{book_id}/tags")
-async def api_book_tags(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    raw_tags = body.get("tags") or []
+def api_book_tags(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    raw_tags = data.get("tags") or []
     clean_tags = []
     seen_tags = set()
     for t in raw_tags:
@@ -496,14 +638,15 @@ async def api_book_tags(book_id: str, request: Request):
 
 
 @app.post("/api/books/{book_id}/bookmarks")
-async def api_add_bookmark(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    bm_id = body.get("id") or f"bm_{int(datetime.now().timestamp() * 1000)}"
-    ch_idx = int(body.get("chapter_index", 0))
-    ch_title = (body.get("chapter_title") or "").strip()
-    scroll_pct = float(body.get("scroll_percent", 0.0))
-    label = (body.get("label") or "").strip() or f"Section {ch_idx + 1} ({round(scroll_pct * 100)}%)"
-    excerpt = (body.get("excerpt") or "").strip()[:240]
+def api_add_bookmark(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    bm_id = data.get("id") or f"bm_{int(datetime.now().timestamp() * 1000)}"
+    ch_idx = int(data.get("chapter_index", 0))
+    ch_title = (data.get("chapter_title") or "").strip()
+    scroll_pct = float(data.get("scroll_percent", 0.0))
+    label = (data.get("label") or "").strip() or f"Section {ch_idx + 1} ({round(scroll_pct * 100)}%)"
+    excerpt = (data.get("excerpt") or "").strip()[:240]
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db()
     try:
@@ -526,6 +669,7 @@ async def api_add_bookmark(book_id: str, request: Request):
 
 @app.delete("/api/books/{book_id}/bookmarks/{bm_id}")
 def api_delete_bookmark(book_id: str, bm_id: str):
+    book_id = _require_valid_book_id(book_id)
     conn = get_db()
     try:
         with conn:
@@ -539,20 +683,26 @@ def api_delete_bookmark(book_id: str, bm_id: str):
 
 
 @app.post("/api/books/{book_id}/annotations")
-async def api_upsert_annotation(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    ann_id = body.get("id") or f"ann_{int(datetime.now().timestamp() * 1000)}"
+def api_upsert_annotation(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    ann_id = data.get("id") or f"ann_{int(datetime.now().timestamp() * 1000)}"
     now_iso = datetime.now(timezone.utc).isoformat()
+    page_number = str(data.get("page_number") or "")
+    pdf_page = int(data.get("pdf_page") or 0)
+    if pdf_page <= 0 and page_number:
+        pdf_page = parse_pdf_page_number(page_number)
     conn = get_db()
     try:
         with conn:
             conn.execute(
                 """
                 INSERT INTO annotations
-                (id, book_id, chapter_index, chapter_href, chapter_title, page_number, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, book_id, chapter_index, chapter_href, chapter_title, page_number, pdf_page, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     page_number = COALESCE(NULLIF(excluded.page_number, ''), annotations.page_number),
+                    pdf_page = CASE WHEN excluded.pdf_page > 0 THEN excluded.pdf_page ELSE annotations.pdf_page END,
                     note = excluded.note,
                     gemini_response = excluded.gemini_response,
                     color = excluded.color,
@@ -561,15 +711,16 @@ async def api_upsert_annotation(book_id: str, request: Request):
                 (
                     ann_id,
                     book_id,
-                    int(body.get("chapter_index", 0)),
-                    body.get("chapter_href", ""),
-                    body.get("chapter_title", ""),
-                    body.get("page_number", ""),
-                    body.get("selected_text", ""),
-                    body.get("note", ""),
-                    body.get("gemini_response", ""),
-                    body.get("color", "yellow"),
-                    int(body.get("occurrence_index", 0)),
+                    int(data.get("chapter_index", 0)),
+                    data.get("chapter_href", ""),
+                    data.get("chapter_title", ""),
+                    page_number,
+                    pdf_page,
+                    data.get("selected_text", ""),
+                    data.get("note", ""),
+                    data.get("gemini_response", ""),
+                    data.get("color", "yellow"),
+                    int(data.get("occurrence_index", 0)),
                     now_iso,
                     now_iso,
                 ),
@@ -585,6 +736,7 @@ async def api_upsert_annotation(book_id: str, request: Request):
 
 @app.delete("/api/books/{book_id}/annotations/{ann_id}")
 def api_delete_annotation(book_id: str, ann_id: str):
+    book_id = _require_valid_book_id(book_id)
     conn = get_db()
     try:
         with conn:
@@ -598,6 +750,7 @@ def api_delete_annotation(book_id: str, ann_id: str):
 
 @app.post("/api/books/{book_id}/sync-drive")
 def api_sync_drive(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     return sync_annotations_to_drive(book_id)
 
 
@@ -606,6 +759,7 @@ def api_sync_drive(book_id: str):
 
 @app.get("/api/books/{book_id}/export.md")
 def api_export_md(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     conn = get_db()
     try:
         book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -622,12 +776,13 @@ def api_export_md(book_id: str):
     return Response(
         content=md_text.encode("utf-8"),
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        headers={"Content-Disposition": _content_disposition_attachment(fname)},
     )
 
 
 @app.get("/api/books/{book_id}/export.bib")
 def api_export_bib(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     conn = get_db()
     try:
         book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -640,12 +795,13 @@ def api_export_bib(book_id: str):
     return Response(
         content=bib_text.encode("utf-8"),
         media_type="application/x-bibtex; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        headers={"Content-Disposition": _content_disposition_attachment(fname)},
     )
 
 
 @app.post("/api/books/{book_id}/export-gdoc")
 def api_export_gdoc(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     res = export_notes_to_gdoc(book_id)
     return {"ok": True, "doc": res}
 
@@ -654,10 +810,11 @@ def api_export_gdoc(book_id: str):
 
 
 @app.post("/api/books/{book_id}/argument-map")
-async def api_argument_map(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    ch_idx = int(body.get("chapter_index", 0))
-    force = bool(body.get("force", False))
+def api_argument_map(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    ch_idx = int(data.get("chapter_index", 0))
+    force = bool(data.get("force", False))
 
     if not force:
         conn = get_db()
@@ -731,10 +888,10 @@ async def api_argument_map(book_id: str, request: Request):
 
 
 @app.post("/api/gemini/compare")
-async def api_gemini_compare(request: Request):
-    body = await _read_json_body(request)
-    book_ids = body.get("book_ids") or []
-    topic = (body.get("topic") or "").strip()
+def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    book_ids = data.get("book_ids") or []
+    topic = (data.get("topic") or "").strip()
     if len(book_ids) < 2 or not topic:
         return JSONResponse({"error": "Provide at least 2 book_ids and a topic", "code": "ERROR"}, status_code=400)
 
@@ -780,9 +937,10 @@ async def api_gemini_compare(request: Request):
 
 
 @app.post("/api/books/{book_id}/report")
-async def api_book_report(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    mode = body.get("mode") or "structured"
+def api_book_report(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    mode = data.get("mode") or "structured"
     book = ensure_book_downloaded_and_parsed(book_id)
     conn = get_db()
     try:
@@ -831,7 +989,7 @@ async def api_book_report(book_id: str, request: Request):
     structured_md = "\n".join(grouped_lines)
 
     if mode == "gemini":
-        model = body.get("model") or get_setting("gemini_model", "gemini-4-hydrogen")
+        model = data.get("model") or get_setting("gemini_model", "gemini-4-hydrogen")
         sys_inst = (
             f'You are an expert academic research assistant generating a formal Reading Report for "{book.get("title")}" by {book.get("author")}.\n'
             "The reader uses a strict 5-color analytical coding system:\n"
@@ -1008,8 +1166,9 @@ def _save_gemini_chat_turn(book_id: str, ctx: dict, gem_res: dict) -> dict:
 
 @app.post("/api/books/{book_id}/gemini/stream")
 async def api_book_gemini_stream(book_id: str, request: Request):
+    book_id = _require_valid_book_id(book_id)
     body = await _read_json_body(request)
-    ctx = _build_gemini_chat_context(book_id, body)
+    ctx = await asyncio.to_thread(_build_gemini_chat_context, book_id, body)
 
     def _event_gen():
         try:
@@ -1046,9 +1205,9 @@ async def api_book_gemini_stream(book_id: str, request: Request):
 
 
 @app.post("/api/books/{book_id}/gemini")
-async def api_book_gemini(book_id: str, request: Request):
-    body = await _read_json_body(request)
-    ctx = _build_gemini_chat_context(book_id, body)
+def api_book_gemini(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    ctx = _build_gemini_chat_context(book_id, body or {})
     try:
         gem_res = call_gemini_interactions_api(
             prompt=ctx["full_prompt"],
@@ -1071,6 +1230,7 @@ async def api_book_gemini(book_id: str, request: Request):
 
 @app.delete("/api/books/{book_id}/chats")
 def api_delete_chats(book_id: str):
+    book_id = _require_valid_book_id(book_id)
     conn = get_db()
     try:
         with conn:
@@ -1085,6 +1245,7 @@ def api_delete_chats(book_id: str):
 
 @app.get("/epub/{book_id}/{rel_path:path}")
 def serve_epub_resource(book_id: str, rel_path: str):
+    book_id = _require_valid_book_id(book_id)
     res = read_epub_resource(book_id, rel_path)
     if not res:
         return Response(content="EPUB resource not found", status_code=404)
@@ -1098,7 +1259,11 @@ def serve_epub_resource(book_id: str, rel_path: str):
 
 @app.get("/pdf/{book_id}/book.pdf")
 def serve_pdf_file(book_id: str):
-    pdf_path = BOOKS_DIR / book_id / "book.pdf"
+    book_id = _require_valid_book_id(book_id)
+    books_root = BOOKS_DIR.resolve()
+    pdf_path = (BOOKS_DIR / book_id / "book.pdf").resolve()
+    if not pdf_path.is_relative_to(books_root):
+        return Response(content="Forbidden", status_code=403)
     if not pdf_path.is_file():
         ensure_book_downloaded_and_parsed(book_id)
     if not pdf_path.is_file():

@@ -4,9 +4,20 @@ from __future__ import annotations
 
 import mimetypes
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
+
+_VALID_BOOK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def validate_book_id(book_id: str) -> str:
+    """Validates a Drive/library book ID to prevent filesystem path traversal."""
+    bid = str(book_id or "").strip()
+    if not bid or ".." in bid or not _VALID_BOOK_ID_RE.match(bid):
+        raise ValueError(f"Invalid book_id: {book_id!r}")
+    return bid
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"

@@ -1,6 +1,16 @@
-const SHELL_CACHE = "folio-shell-v4";
+const SHELL_CACHE = "folio-shell-v5";
 const EPUB_CACHE = "folio-epub-v2";
-const SHELL_ASSETS = ["/", "/styles.css", "/app.js", "/icon.svg", "/manifest.json"];
+const SHELL_ASSETS = [
+  "/",
+  "/styles.css?v=12",
+  "/pdf_viewer.js?v=12",
+  "/app.js?v=12",
+  "/vendor/pdf.min.js",
+  "/vendor/pdf.worker.min.js",
+  "/vendor/pdf_viewer.min.css",
+  "/icon.svg",
+  "/manifest.json",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -30,8 +40,12 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Cache-first for immutable EPUB resources & cover thumbnails (enables instant chapter turns & offline reading)
-  if (url.pathname.startsWith("/epub/") || /^\/api\/books\/[^/]+\/cover$/.test(url.pathname)) {
+  // Cache-first for immutable EPUB resources, self-hosted PDF.js vendor assets & cover thumbnails
+  if (
+    url.pathname.startsWith("/epub/") ||
+    url.pathname.startsWith("/vendor/") ||
+    /^\/api\/books\/[^/]+\/cover$/.test(url.pathname)
+  ) {
     event.respondWith(
       caches.open(EPUB_CACHE).then((cache) =>
         cache.match(req).then((cached) => {
@@ -46,8 +60,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Never intercept dynamic API calls
-  if (url.pathname.startsWith("/api/")) return;
+  // Never intercept dynamic API calls or byte-range PDF streams
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/pdf/")) return;
 
   // Network-first for static shell assets so updates appear immediately while keeping offline fallback
   event.respondWith(
@@ -57,7 +71,7 @@ self.addEventListener("fetch", (event) => {
           if (resp.ok) cache.put(req, resp.clone());
           return resp;
         })
-        .catch(() => cache.match(req))
+        .catch(() => cache.match(req, { ignoreSearch: true }))
     )
   );
 });

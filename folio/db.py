@@ -8,10 +8,83 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 from .config import BASE_DIR, BOOKS_DIR, COVERS_DIR, DATA_DIR, DB_PATH, ensure_data_dirs, migrate_legacy_data_if_needed
+
+_T = TypeVar("_T")
+
+_PROGRESS_META_LOCK = threading.Lock()
+_PROGRESS_META_CACHE: Dict[str, List[Tuple[str, int]]] = {}
+_PROGRESS_META_MAX = 256
+
+
+def chunked(seq: Sequence[_T], size: int = 450) -> Iterator[Sequence[_T]]:
+    """Yields slices of at most `size` items so SQLite IN (...) stays safely under variable limits."""
+    for i in range(0, len(seq), size):
+        yield seq[i : i + size]
+
+
+def invalidate_progress_meta_cache(book_id: Optional[str] = None):
+    with _PROGRESS_META_LOCK:
+        if book_id is None:
+            _PROGRESS_META_CACHE.clear()
+        else:
+            _PROGRESS_META_CACHE.pop(book_id, None)
+
+
+def get_progress_summary_for_book(
+    conn: sqlite3.Connection, book_id: str, last_chapter_index: int, scroll_percent: float
+) -> Tuple[int, int, str, int]:
+    """
+    Fast progress calculation backed by a slim in-memory cache of (chapter_title, word_count)
+    so frequent scroll updates do not re-parse manifest_json on every request.
+    """
+    with _PROGRESS_META_LOCK:
+        chapters_meta = _PROGRESS_META_CACHE.get(book_id)
+
+    if chapters_meta is None:
+        row = conn.execute("SELECT manifest_json FROM books WHERE id = ?", (book_id,)).fetchone()
+        chapters_meta = []
+        if row and row["manifest_json"]:
+            try:
+                manifest = json.loads(row["manifest_json"])
+                chapters_meta = [
+                    (c.get("title") or f"Sec. {i + 1}", int(c.get("word_count") or 0))
+                    for i, c in enumerate((manifest or {}).get("chapters") or [])
+                ]
+            except Exception:
+                chapters_meta = []
+        with _PROGRESS_META_LOCK:
+            if len(_PROGRESS_META_CACHE) >= _PROGRESS_META_MAX:
+                _PROGRESS_META_CACHE.pop(next(iter(_PROGRESS_META_CACHE)))
+            _PROGRESS_META_CACHE[book_id] = chapters_meta
+
+    ch_count = len(chapters_meta)
+    if ch_count == 0:
+        return 0, 0, f"Sec. {max(0, last_chapter_index) + 1}", int(round(max(0.0, min(1.0, scroll_percent)) * 100))
+
+    idx = max(0, min(ch_count - 1, int(last_chapter_index or 0)))
+    ch_title = chapters_meta[idx][0] or f"Sec. {idx + 1}"
+    total_words = sum(wc for _, wc in chapters_meta)
+    sp = max(0.0, min(1.0, float(scroll_percent or 0.0)))
+
+    if total_words > 0:
+        words_before = sum(chapters_meta[i][1] for i in range(idx))
+        cur_words = chapters_meta[idx][1]
+        pct = min(100, int(round(((words_before + cur_words * sp) / total_words) * 100)))
+    else:
+        pct = min(100, int(round(((idx + sp) / ch_count) * 100)))
+    return ch_count, total_words, ch_title, pct
+
+
+def parse_pdf_page_number(page_number: str) -> int:
+    """Extracts a 1-based integer PDF page from strings like 'p. 12' or '12'."""
+    s = str(page_number or "").strip()
+    m = re.match(r"^(?:p\.?\s*)?(\d+)$", s, re.IGNORECASE)
+    return int(m.group(1)) if m else 0
 
 
 def get_db() -> sqlite3.Connection:
@@ -234,6 +307,26 @@ def init_db():
             ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(annotations)").fetchall()}
             if "page_number" not in ann_cols:
                 conn.execute("ALTER TABLE annotations ADD COLUMN page_number TEXT DEFAULT ''")
+            if "pdf_page" not in ann_cols:
+                conn.execute("ALTER TABLE annotations ADD COLUMN pdf_page INTEGER DEFAULT 0")
+
+            # One-time backfill of pdf_page for existing PDF annotations so editing citation strings never hides highlights
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'annotations_pdf_page_backfill_v1'").fetchone():
+                pdf_ann_rows = conn.execute(
+                    """
+                    SELECT a.id, a.page_number
+                    FROM annotations a
+                    JOIN books b ON b.id = a.book_id
+                    WHERE COALESCE(b.format, 'epub') = 'pdf'
+                      AND COALESCE(a.pdf_page, 0) = 0
+                      AND COALESCE(a.page_number, '') != ''
+                    """
+                ).fetchall()
+                for ar in pdf_ann_rows:
+                    pno = parse_pdf_page_number(ar["page_number"])
+                    if pno > 0:
+                        conn.execute("UPDATE annotations SET pdf_page = ? WHERE id = ?", (pno, ar["id"]))
+                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('annotations_pdf_page_backfill_v1', '1')")
 
             # Secondary indexes
             conn.executescript(

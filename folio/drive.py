@@ -33,12 +33,16 @@ from .config import (
     IGNORED_FOLDER_IDS,
     IGNORED_FOLDER_NAMES,
     PDF_ROOT_FOLDERS,
+    validate_book_id,
 )
 from .db import (
+    chunked,
     compute_progress_summary,
     get_db,
     get_setting,
     index_book_chapters_fts,
+    invalidate_progress_meta_cache,
+    parse_pdf_page_number,
     set_setting,
     upsert_annotation_fts,
 )
@@ -55,6 +59,22 @@ from .pdf_reader import (
 
 _DRIVE_TOKEN_CACHE = {"access_token": "", "expires_at": 0.0}
 _DRIVE_TOKEN_LOCK = threading.Lock()
+
+_DRIVE_HTTP_LOCK = threading.Lock()
+_DRIVE_HTTP_CLIENT: Optional[httpx.Client] = None
+
+
+def _get_drive_client() -> httpx.Client:
+    """Shared keep-alive HTTP client for Google Drive REST & OAuth calls."""
+    global _DRIVE_HTTP_CLIENT
+    with _DRIVE_HTTP_LOCK:
+        if _DRIVE_HTTP_CLIENT is None or _DRIVE_HTTP_CLIENT.is_closed:
+            _DRIVE_HTTP_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(120.0, connect=15.0),
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+            )
+        return _DRIVE_HTTP_CLIENT
 
 _META_ENRICH_LOCK = threading.Lock()
 _META_ENRICH_RUNNING = False
@@ -108,19 +128,20 @@ def get_drive_access_token() -> str:
         cfg = get_drive_oauth_config()
         if not (cfg["client_id"] and cfg["client_secret"] and cfg["refresh_token"]):
             raise RuntimeError("Google Drive OAuth is not configured.")
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(
-                "https://oauth2.googleapis.com/token",
-                data={
-                    "client_id": cfg["client_id"],
-                    "client_secret": cfg["client_secret"],
-                    "refresh_token": cfg["refresh_token"],
-                    "grant_type": "refresh_token",
-                },
-            )
-            if resp.status_code != 200:
-                raise RuntimeError(f"Google OAuth token refresh failed ({resp.status_code}): {resp.text}")
-            data = resp.json()
+        client = _get_drive_client()
+        resp = client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "refresh_token": cfg["refresh_token"],
+                "grant_type": "refresh_token",
+            },
+            timeout=30.0,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Google OAuth token refresh failed ({resp.status_code}): {resp.text}")
+        data = resp.json()
         tok = data["access_token"]
         _DRIVE_TOKEN_CACHE["access_token"] = tok
         _DRIVE_TOKEN_CACHE["expires_at"] = time.time() + float(data.get("expires_in", 3500))
@@ -132,23 +153,23 @@ def drive_rest_json(url: str, method: str = "GET", body_bytes: Optional[bytes] =
     headers = {"Authorization": f"Bearer {token}"}
     if body_bytes is not None:
         headers["Content-Type"] = content_type
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.request(method, url, content=body_bytes, headers=headers)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Google Drive API error ({resp.status_code}): {resp.text}")
-        return resp.json() if resp.text else {}
+    client = _get_drive_client()
+    resp = client.request(method, url, content=body_bytes, headers=headers, timeout=60.0)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Google Drive API error ({resp.status_code}): {resp.text}")
+    return resp.json() if resp.text else {}
 
 
 def drive_rest_download(file_id: str, out_path: Path):
     token = get_drive_access_token()
     url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
-    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}) as resp:
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Google Drive download error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}")
-            with out_path.open("wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
+    client = _get_drive_client()
+    with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}, timeout=120.0) as resp:
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Google Drive download error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}")
+        with out_path.open("wb") as f:
+            for chunk in resp.iter_bytes(chunk_size=65536):
+                f.write(chunk)
 
 
 def drive_rest_upload_file(
@@ -179,19 +200,20 @@ def drive_rest_upload_file(
     else:
         url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink"
         method = "POST"
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.request(
-            method,
-            url,
-            content=body,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": f"multipart/related; boundary={boundary}",
-            },
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Google Drive upload error ({resp.status_code}): {resp.text}")
-        return resp.json()
+    client = _get_drive_client()
+    resp = client.request(
+        method,
+        url,
+        content=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": f"multipart/related; boundary={boundary}",
+        },
+        timeout=60.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Google Drive upload error ({resp.status_code}): {resp.text}")
+    return resp.json()
 
 
 def drive_rest_search_epubs() -> list:
@@ -371,6 +393,7 @@ def hide_book(book_id: str) -> dict:
     so future Google Drive syncs never re-add it. Cleans up local cached EPUB/cover
     while preserving any annotations in case the user restores it later.
     """
+    book_id = validate_book_id(book_id)
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db()
     try:
@@ -446,6 +469,7 @@ def restore_hidden_book(book_id: str) -> dict:
                 name = snap.get("name") or row["name"] or f"{book_id}.epub"
                 title = snap.get("title") or row["title"] or name
                 author = snap.get("author") or row["author"] or ""
+                fmt = snap.get("format") or ("pdf" if name.lower().endswith(".pdf") else "epub")
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO books
@@ -453,8 +477,8 @@ def restore_hidden_book(book_id: str) -> dict:
                      folder_path, tags, meta_verified, size, modified_time, web_view_link,
                      downloaded, last_chapter_index, scroll_percent, last_opened_at,
                      annotations_drive_id, last_synced_at, chapter_count, total_words,
-                     last_chapter_title, progress_percent, has_cover)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                     last_chapter_title, progress_percent, has_cover, format, pdf_category, page_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                     """,
                     (
                         book_id,
@@ -480,6 +504,9 @@ def restore_hidden_book(book_id: str) -> dict:
                         int(snap.get("total_words") or 0),
                         snap.get("last_chapter_title") or "",
                         int(snap.get("progress_percent") or 0),
+                        fmt,
+                        snap.get("pdf_category") or "",
+                        int(snap.get("page_count") or 0),
                     ),
                 )
         brow = conn.execute(
@@ -491,6 +518,9 @@ def restore_hidden_book(book_id: str) -> dict:
                    b.annotations_drive_id, b.last_synced_at,
                    b.chapter_count, b.total_words, b.last_chapter_title, b.progress_percent,
                    COALESCE(b.has_cover, 0) AS has_cover,
+                   COALESCE(b.format, 'epub') AS format,
+                   COALESCE(b.pdf_category, '') AS pdf_category,
+                   COALESCE(b.page_count, 0) AS page_count,
                    (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id) AS annotation_count
             FROM books b WHERE b.id = ?
             """,
@@ -557,8 +587,9 @@ def prune_stale_epub_cache(days: int = 10) -> dict:
             invalidate_epub_cache(bid)
         if stale_ids:
             with conn:
-                placeholders = ",".join("?" for _ in stale_ids)
-                conn.execute(f"UPDATE books SET downloaded = 0 WHERE id IN ({placeholders})", tuple(stale_ids))
+                for batch in chunked(stale_ids):
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(f"UPDATE books SET downloaded = 0 WHERE id IN ({placeholders})", tuple(batch))
     finally:
         conn.close()
     return {"cleared_count": len(stale_ids), "freed_bytes": freed_bytes, "days": days}
@@ -569,6 +600,7 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
     Ensures book.epub or book.pdf is downloaded locally and parsed.
     Populates chapter_text_fts and precomputed progress columns.
     """
+    book_id = validate_book_id(book_id)
     with _get_book_lock(book_id):
         conn = get_db()
         try:
@@ -651,6 +683,7 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                         index_book_chapters_fts(book_id, chapter_plain_texts, conn=conn)
                 finally:
                     conn.close()
+                invalidate_progress_meta_cache(book_id)
 
                 try_import_annotations_from_drive(book_id, book["name"])
             else:
@@ -728,6 +761,7 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                         index_book_chapters_fts(book_id, chapter_plain_texts, conn=conn)
                 finally:
                     conn.close()
+                invalidate_progress_meta_cache(book_id)
 
                 try_import_annotations_from_drive(book_id, book["name"])
             else:
@@ -1010,8 +1044,9 @@ def sync_library_from_drive(allow_cache_fallback: bool = True) -> list:
     try:
         with conn:
             if ignored_file_ids:
-                placeholders = ",".join("?" for _ in ignored_file_ids)
-                conn.execute(f"DELETE FROM books WHERE id IN ({placeholders})", tuple(ignored_file_ids))
+                for batch in chunked(list(ignored_file_ids)):
+                    placeholders = ",".join("?" for _ in batch)
+                    conn.execute(f"DELETE FROM books WHERE id IN ({placeholders})", tuple(batch))
 
             for item in items:
                 mime = item.get("mimeType", "")
@@ -1064,6 +1099,7 @@ def sync_library_from_drive(allow_cache_fallback: bool = True) -> list:
 
 def save_cover_thumbnail(book_id: str, cover_bytes: bytes, cover_href: str) -> bool:
     """Saves cover image bytes to DATA_DIR/covers/<book_id>.<ext> (capped at 1.5 MB, with disk guard)."""
+    book_id = validate_book_id(book_id)
     if not cover_bytes or len(cover_bytes) > 1_500_000:
         return False
     COVERS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1086,6 +1122,10 @@ def save_cover_thumbnail(book_id: str, cover_bytes: bytes, cover_href: str) -> b
 
 
 def find_cached_cover(book_id: str) -> Optional[Path]:
+    try:
+        book_id = validate_book_id(book_id)
+    except ValueError:
+        return None
     if not COVERS_DIR.is_dir():
         return None
     for p in COVERS_DIR.glob(f"{book_id}.*"):
@@ -1258,16 +1298,16 @@ def extract_remote_opf_and_cover(file_id: str, known_size: int = 0) -> Tuple[str
     token = get_drive_access_token()
     url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
     headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-        size = int(known_size or 0)
-        if size <= 0:
-            head = client.head(url, headers=headers)
-            size = int(head.headers.get("content-length") or 0)
-        if size <= 0:
-            raise RuntimeError("Could not determine remote EPUB size for Range request")
-        remote_f = _RangeHTTPFile(url, headers, size, client)
-        with zipfile.ZipFile(remote_f, "r") as zf:
-            return _extract_opf_and_cover_from_zip(zf)
+    client = _get_drive_client()
+    size = int(known_size or 0)
+    if size <= 0:
+        head = client.head(url, headers=headers, timeout=30.0)
+        size = int(head.headers.get("content-length") or 0)
+    if size <= 0:
+        raise RuntimeError("Could not determine remote EPUB size for Range request")
+    remote_f = _RangeHTTPFile(url, headers, size, client)
+    with zipfile.ZipFile(remote_f, "r") as zf:
+        return _extract_opf_and_cover_from_zip(zf)
 
 
 def start_background_metadata_enrichment(limit: int = 5000, format_filter: str = ""):
@@ -1397,8 +1437,7 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                     SELECT id, COALESCE(size, 0) AS size, COALESCE(format, 'epub') AS format,
                            COALESCE(title, '') AS title, COALESCE(author, '') AS author
                     FROM books
-                    WHERE (COALESCE(meta_verified, 0) = 0 OR publisher IS NULL OR publisher = ''
-                           OR (COALESCE(format, 'epub') = 'pdf' AND (COALESCE(author, '') = '' OR COALESCE(has_cover, 0) = 0)))
+                    WHERE COALESCE(meta_verified, 0) = 0
                       {where_fmt}
                     ORDER BY CASE WHEN COALESCE(format, 'epub') = 'pdf' THEN 0 ELSE 1 END,
                              downloaded DESC, modified_time DESC
@@ -1479,11 +1518,12 @@ def try_import_annotations_from_drive(book_id: str, epub_name: str):
                 with conn:
                     conn.execute("UPDATE books SET annotations_drive_id = ? WHERE id = ?", (comp_id, book_id))
                     for a in anns:
+                        raw_pdf_pg = int(a.get("pdf_page") or 0) or parse_pdf_page_number(a.get("page_number") or "")
                         conn.execute(
                             """
                             INSERT OR IGNORE INTO annotations
-                            (id, book_id, chapter_index, chapter_href, chapter_title, page_number, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            (id, book_id, chapter_index, chapter_href, chapter_title, page_number, pdf_page, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 a["id"],
@@ -1492,6 +1532,7 @@ def try_import_annotations_from_drive(book_id: str, epub_name: str):
                                 a.get("chapter_href", ""),
                                 a.get("chapter_title", ""),
                                 a.get("page_number", ""),
+                                raw_pdf_pg,
                                 a.get("selected_text", ""),
                                 a.get("note", ""),
                                 a.get("gemini_response", ""),
@@ -2085,8 +2126,13 @@ def sync_pdfs_from_drive() -> dict:
 
             # Remove stale uncompiled_folders entries that no longer exist
             if uncompiled_ids:
-                ph = ",".join("?" for _ in uncompiled_ids)
-                conn.execute(f"DELETE FROM uncompiled_folders WHERE folder_id NOT IN ({ph})", tuple(uncompiled_ids))
+                existing_u = [
+                    r["folder_id"] for r in conn.execute("SELECT folder_id FROM uncompiled_folders").fetchall()
+                ]
+                stale_u = [fid for fid in existing_u if fid not in uncompiled_ids]
+                for batch in chunked(stale_u):
+                    ph = ",".join("?" for _ in batch)
+                    conn.execute(f"DELETE FROM uncompiled_folders WHERE folder_id IN ({ph})", tuple(batch))
             else:
                 conn.execute("DELETE FROM uncompiled_folders")
 
@@ -2103,9 +2149,9 @@ def sync_pdfs_from_drive() -> dict:
                     ).fetchall()
                 ]
                 stale_pdfs = [pid for pid in existing_pdfs if pid not in kept_ids]
-                if stale_pdfs:
-                    ph = ",".join("?" for _ in stale_pdfs)
-                    conn.execute(f"DELETE FROM books WHERE id IN ({ph})", tuple(stale_pdfs))
+                for batch in chunked(stale_pdfs):
+                    ph = ",".join("?" for _ in batch)
+                    conn.execute(f"DELETE FROM books WHERE id IN ({ph})", tuple(batch))
     finally:
         conn.close()
 

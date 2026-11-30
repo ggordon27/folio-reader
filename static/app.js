@@ -66,6 +66,9 @@ const state = {
   lastInteractionId: "",
   selectedText: "",
   selectedPageNumber: "",
+  selectedPdfPage: 0,
+  selectedOccurrenceIndex: 0,
+  pointerInSelectionPopover: false,
   activeEndnote: null,
   endnoteDocCache: {},
   attachedPassage: "",
@@ -112,7 +115,6 @@ const el = {
   uncompiledList: document.getElementById("uncompiledList"),
   epubFrameContainer: document.getElementById("epubFrameContainer"),
   pdfViewerContainer: document.getElementById("pdfViewerContainer"),
-  btnTypographyMenu: document.getElementById("btnTypographyMenu"),
   btnViewGrid: document.getElementById("btnViewGrid"),
   btnViewList: document.getElementById("btnViewList"),
   continueReadingSection: document.getElementById("continueReadingSection"),
@@ -570,8 +572,9 @@ async function fetchBooks(forceSync = false) {
 
 function populateFolderDropdown() {
   if (!el.libraryFolderSelect) return;
+  const shelfBooks = getBooksForCurrentShelf();
   const folderCounts = {};
-  for (const b of getBooksForCurrentShelf()) {
+  for (const b of shelfBooks) {
     const fp = (b.folder_path || "").trim();
     if (fp) {
       folderCounts[fp] = (folderCounts[fp] || 0) + 1;
@@ -580,7 +583,7 @@ function populateFolderDropdown() {
   const sortedFolders = Object.keys(folderCounts).sort((a, b) => a.localeCompare(b));
   const currentVal = state.folderFilter;
   el.libraryFolderSelect.innerHTML =
-    `<option value="">All Drive Folders (${state.books.length} books)</option>` +
+    `<option value="">All Drive Folders (${shelfBooks.length} books)</option>` +
     sortedFolders
       .map(
         (f) =>
@@ -857,7 +860,7 @@ function renderLibraryGrid() {
     return;
   }
 
-  const visibleBooks = q || folderFilter || tagFilter || pdfCatFilter ? filtered : filtered.slice(0, state.displayLimit);
+  const visibleBooks = filtered.slice(0, state.displayLimit);
 
   el.libraryGrid.innerHTML =
     visibleBooks
@@ -944,52 +947,13 @@ function renderLibraryGrid() {
       `;
       })
       .join("") +
-    (!q && !folderFilter && !tagFilter && !pdfCatFilter && filtered.length > state.displayLimit
+    (filtered.length > state.displayLimit
       ? `<div style="grid-column: 1 / -1; text-align: center; padding: 16px;">
           <button id="btnShowMoreBooks" class="btn btn-secondary">
-            Show More Books (${state.displayLimit} of ${filtered.length} shown — or use Search / Folder Filter above)
+            Show More Books (${visibleBooks.length} of ${filtered.length} shown)
           </button>
         </div>`
       : "");
-
-  el.libraryGrid.querySelectorAll(".book-card, .library-list-row").forEach((card) => {
-    card.addEventListener("click", () => {
-      openBook(card.dataset.bookId);
-    });
-  });
-
-  el.libraryGrid.querySelectorAll(".btn-add-tag").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openTagPicker(btn.dataset.bookId, btn);
-    });
-  });
-
-  el.libraryGrid.querySelectorAll(".btn-rm-tag").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const bid = btn.dataset.bookId;
-      const tag = btn.dataset.tag;
-      const book = state.books.find((b) => b.id === bid);
-      const nextTags = (book?.tags || []).filter((t) => t !== tag);
-      updateBookTags(bid, nextTags);
-    });
-  });
-
-  el.libraryGrid.querySelectorAll("[data-remove-book]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      removeBookFromLibrary(btn.dataset.removeBook);
-    });
-  });
-
-  const btnMore = document.getElementById("btnShowMoreBooks");
-  if (btnMore) {
-    btnMore.addEventListener("click", () => {
-      state.displayLimit += 200;
-      renderLibraryGrid();
-    });
-  }
 }
 
 async function removeBookFromLibrary(bookId) {
@@ -1147,11 +1111,12 @@ async function openBook(bookId, opts = {}) {
 
       await window.FolioPdfViewer.open(
         bookId,
-        { startPage },
+        { startPage, highlightPhrase: opts.highlightPhrase || "" },
         {
           getAnnotations: () => state.annotations,
           onPageChange: (pno, total) => {
             const chIdx = _mapPageToChapterIdx(pno);
+            const chChanged = chIdx !== state.currentChapterIndex;
             state.currentChapterIndex = chIdx;
             const curCh = chapters[chIdx];
             el.headerChapterTitle.textContent = curCh ? `${curCh.title} · p. ${pno}` : `Page ${pno}`;
@@ -1160,21 +1125,29 @@ async function openBook(bookId, opts = {}) {
             el.btnNextChapter.disabled = chIdx >= chapters.length - 1;
             const bar = document.getElementById("chapterProgressBar");
             if (bar) bar.style.width = `${Math.round((pno / Math.max(1, total)) * 100)}%`;
-            renderToc();
+            if (chChanged) updateTocActiveState();
           },
           onScrollSave: (pno, scrollPct) => {
             debouncedPdfProgress(pno, scrollPct);
           },
-          onTextSelect: ({ text, pageNumber, pageNum }) => {
+          onTextSelect: ({ text, pageNumber, pageNum, occurrenceIndex }) => {
             const chIdx = _mapPageToChapterIdx(pageNum);
             state.currentChapterIndex = chIdx;
             state.selectedText = text;
             state.selectedPageNumber = pageNumber;
+            state.selectedPdfPage = pageNum || 0;
+            state.selectedOccurrenceIndex = occurrenceIndex || 0;
             el.selectionPopover?.classList.remove("hidden");
           },
           onTextClear: () => {
+            if (state.pointerInSelectionPopover) return;
             state.selectedText = "";
+            state.selectedPdfPage = 0;
+            state.selectedOccurrenceIndex = 0;
             hideSelectionPopover();
+          },
+          onHighlightClick: (annId, rect) => {
+            showHighlightMiniToolbarForRect(rect, annId);
           },
         }
       );
@@ -1251,6 +1224,13 @@ function backToLibrary() {
   renderLibraryGrid();
 }
 
+function updateTocActiveState() {
+  if (!el.tocList) return;
+  el.tocList.querySelectorAll(".toc-item").forEach((btn) => {
+    btn.classList.toggle("active", parseInt(btn.dataset.chIndex, 10) === state.currentChapterIndex);
+  });
+}
+
 function renderToc() {
   if (!state.activeBook || !state.activeBook.manifest) return;
   const chapters = state.activeBook.manifest.chapters || [];
@@ -1264,13 +1244,6 @@ function renderToc() {
       `;
     })
     .join("");
-
-  el.tocList.querySelectorAll(".toc-item").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = parseInt(btn.dataset.chIndex, 10);
-      loadChapter(idx);
-    });
-  });
 }
 
 async function loadChapter(chapterIndex, highlightSearchPhrase = "") {
@@ -1285,8 +1258,12 @@ async function loadChapter(chapterIndex, highlightSearchPhrase = "") {
   const ch = chapters[chapterIndex];
   if (isActiveBookPdf()) {
     const startPg = ch.start_page || 1;
-    window.FolioPdfViewer?.scrollToPage(startPg);
-    renderToc();
+    if (highlightSearchPhrase) {
+      window.FolioPdfViewer?.scrollToPageAndHighlight(startPg, highlightSearchPhrase);
+    } else {
+      window.FolioPdfViewer?.scrollToPage(startPg);
+    }
+    updateTocActiveState();
     return;
   }
   el.headerChapterTitle.textContent = ch.title;
@@ -1348,6 +1325,37 @@ function injectReaderStylesIntoIframe() {
     mono: `"SFMono-Regular", Consolas, Menlo, monospace`,
   };
   const fontStack = fontMap[state.fontFamily] || fontMap.serif;
+
+  const isDark = state.theme === "dark";
+  const hlPal = isDark
+    ? {
+        fg: "#f3f4f6",
+        yellow: "rgba(250, 204, 21, 0.30)",
+        yellowB: "#eab308",
+        green: "rgba(34, 197, 94, 0.28)",
+        greenB: "#22c55e",
+        blue: "rgba(59, 130, 246, 0.32)",
+        blueB: "#60a5fa",
+        red: "rgba(239, 68, 68, 0.30)",
+        redB: "#f87171",
+        grey: "rgba(156, 163, 175, 0.28)",
+        greyB: "#9ca3af",
+        pink: "rgba(244, 114, 182, 0.30)",
+      }
+    : {
+        fg: "#111827",
+        yellow: "#fef08a",
+        yellowB: "#ca8a04",
+        green: "#bbf7d0",
+        greenB: "#16a34a",
+        blue: "#bfdbfe",
+        blueB: "#2563eb",
+        red: "#fecaca",
+        redB: "#dc2626",
+        grey: "#e5e7eb",
+        greyB: "#4b5563",
+        pink: "#fbcfe8",
+      };
 
   styleEl.textContent = `
     html, body {
@@ -1411,17 +1419,17 @@ function injectReaderStylesIntoIframe() {
       border-radius: 2px;
       padding: 1px 0;
       cursor: pointer;
-      color: #111827 !important;
+      color: ${hlPal.fg} !important;
     }
     mark.folio-hl * {
-      color: #111827 !important;
+      color: ${hlPal.fg} !important;
     }
-    mark.folio-hl-yellow { background-color: #fef08a !important; border-bottom: 2px solid #ca8a04; }
-    mark.folio-hl-green  { background-color: #bbf7d0 !important; border-bottom: 2px solid #16a34a; }
-    mark.folio-hl-blue   { background-color: #bfdbfe !important; border-bottom: 2px solid #2563eb; }
-    mark.folio-hl-red    { background-color: #fecaca !important; border-bottom: 2px solid #dc2626; }
-    mark.folio-hl-grey   { background-color: #e5e7eb !important; border-bottom: 2px solid #4b5563; }
-    mark.folio-hl-pink   { background-color: #fbcfe8 !important; }
+    mark.folio-hl-yellow { background-color: ${hlPal.yellow} !important; border-bottom: 2px solid ${hlPal.yellowB}; }
+    mark.folio-hl-green  { background-color: ${hlPal.green} !important; border-bottom: 2px solid ${hlPal.greenB}; }
+    mark.folio-hl-blue   { background-color: ${hlPal.blue} !important; border-bottom: 2px solid ${hlPal.blueB}; }
+    mark.folio-hl-red    { background-color: ${hlPal.red} !important; border-bottom: 2px solid ${hlPal.redB}; }
+    mark.folio-hl-grey   { background-color: ${hlPal.grey} !important; border-bottom: 2px solid ${hlPal.greyB}; }
+    mark.folio-hl-pink   { background-color: ${hlPal.pink} !important; }
   `;
 }
 
@@ -1558,6 +1566,17 @@ function renderBookmarksList() {
       if (e.target.closest(".btn-del-bm")) return;
       const bm = bms.find((x) => x.id === card.dataset.bmId);
       if (!bm) return;
+      if (isActiveBookPdf()) {
+        const pgMatch = (bm.label || "").match(/\bp\.\s*(\d+)\b/i);
+        if (pgMatch) {
+          window.FolioPdfViewer?.scrollToPage(parseInt(pgMatch[1], 10));
+          return;
+        }
+        const total = window.FolioPdfViewer?.getPageCount() || 1;
+        const estPage = Math.max(1, Math.min(total, Math.round((bm.scroll_percent || 0) * Math.max(1, total - 1)) + 1));
+        window.FolioPdfViewer?.scrollToPage(estPage);
+        return;
+      }
       if (bm.chapter_index === state.currentChapterIndex) {
         scrollIframeToPercent(bm.scroll_percent || 0);
       } else {
@@ -1579,9 +1598,20 @@ async function addBookmark(customLabel = "") {
   if (!state.activeBook) return;
   const chapters = state.activeBook.manifest?.chapters || [];
   const ch = chapters[state.currentChapterIndex] || {};
-  const scrollPct = getIframeScrollPercent();
-  const excerpt = getVisibleExcerpt();
-  const label = (customLabel || "").trim() || `${ch.title || `Section ${state.currentChapterIndex + 1}`} (${Math.round(scrollPct * 100)}%)`;
+  const isPdf = isActiveBookPdf();
+  const scrollPct = isPdf
+    ? (window.FolioPdfViewer?.getScrollPercent() || 0)
+    : getIframeScrollPercent();
+  const excerpt = isPdf
+    ? (window.FolioPdfViewer?.getVisibleExcerpt() || "")
+    : getVisibleExcerpt();
+  const curPdfPage = isPdf ? (window.FolioPdfViewer?.getCurrentPage() || 1) : 0;
+  const defaultLabel = isPdf
+    ? `${ch.title || `Section ${state.currentChapterIndex + 1}`} (p. ${curPdfPage})`
+    : `${ch.title || `Section ${state.currentChapterIndex + 1}`} (${Math.round(scrollPct * 100)}%)`;
+  const label = (customLabel || "").trim()
+    ? (isPdf && !/\bp\.\s*\d+\b/i.test(customLabel) ? `${customLabel.trim()} (p. ${curPdfPage})` : customLabel.trim())
+    : defaultLabel;
 
   try {
     const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/bookmarks`, {
@@ -1686,10 +1716,16 @@ function handleReaderKeydown(e) {
 
   if (e.key === " " || e.code === "Space") {
     e.preventDefault();
-    const win = el.epubFrame?.contentWindow;
-    if (win) {
-      const delta = Math.round(win.innerHeight * 0.85) * (e.shiftKey ? -1 : 1);
-      win.scrollBy({ top: delta, behavior: "smooth" });
+    if (isActiveBookPdf()) {
+      const scroller = document.getElementById("pdfPagesScroll");
+      const delta = Math.round((scroller?.clientHeight || window.innerHeight) * 0.85) * (e.shiftKey ? -1 : 1);
+      window.FolioPdfViewer?.scrollBy(delta);
+    } else {
+      const win = el.epubFrame?.contentWindow;
+      if (win) {
+        const delta = Math.round(win.innerHeight * 0.85) * (e.shiftKey ? -1 : 1);
+        win.scrollBy({ top: delta, behavior: "smooth" });
+      }
     }
     return;
   }
@@ -1711,8 +1747,13 @@ function handleReaderKeydown(e) {
     }
   } else if (e.key === "j" || e.key === "k") {
     e.preventDefault();
-    const win = el.epubFrame?.contentWindow;
-    if (win) win.scrollBy({ top: e.key === "j" ? 220 : -220, behavior: "smooth" });
+    const delta = e.key === "j" ? 220 : -220;
+    if (isActiveBookPdf()) {
+      window.FolioPdfViewer?.scrollBy(delta);
+    } else {
+      const win = el.epubFrame?.contentWindow;
+      if (win) win.scrollBy({ top: delta, behavior: "smooth" });
+    }
   } else if (e.key === "[") {
     e.preventDefault();
     el.leftSidebar?.classList.toggle("collapsed");
@@ -1768,9 +1809,16 @@ function attachIframeListeners() {
     setTimeout(() => handleIframeSelection(win), 20);
   });
 
+  // Android tablet / touch selection handles -> Chrome fires selectionchange instead of mouseup
+  let iframeSelTimer = null;
+  doc.addEventListener("selectionchange", () => {
+    if (iframeSelTimer) clearTimeout(iframeSelTimer);
+    iframeSelTimer = setTimeout(() => handleIframeSelection(win), 200);
+  });
+
   doc.addEventListener("keydown", handleReaderKeydown);
 
-  // Touch swipe left/right for tablet chapter navigation
+  // Touch swipe left/right for tablet chapter navigation (guarded so text selection never turns pages)
   let touchStartX = 0;
   let touchStartY = 0;
   doc.addEventListener("touchstart", (e) => {
@@ -1781,6 +1829,11 @@ function attachIframeListeners() {
   }, { passive: true });
   doc.addEventListener("touchend", (e) => {
     if (e.changedTouches.length !== 1) return;
+    const activeSel = win.getSelection();
+    if (activeSel && !activeSel.isCollapsed && activeSel.toString().trim().length >= 2) {
+      setTimeout(() => handleIframeSelection(win), 60);
+      return;
+    }
     const dx = e.changedTouches[0].clientX - touchStartX;
     const dy = e.changedTouches[0].clientY - touchStartY;
     if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.6) {
@@ -1894,6 +1947,26 @@ function attachIframeListeners() {
   });
 }
 
+function sanitizeEndnoteHtml(rawHtml) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(`<div>${rawHtml || ""}</div>`, "text/html");
+  const root = doc.body.firstElementChild;
+  if (!root) return "";
+  root.querySelectorAll("script, style, iframe, object, embed, form, link, meta, base").forEach((n) => n.remove());
+  root.querySelectorAll("*").forEach((node) => {
+    for (const attr of Array.from(node.attributes)) {
+      const name = attr.name.toLowerCase();
+      const val = (attr.value || "").trim().toLowerCase();
+      if (name.startsWith("on") || name === "srcdoc") {
+        node.removeAttribute(attr.name);
+      } else if ((name === "href" || name === "src" || name === "xlink:href") && (val.startsWith("javascript:") || val.startsWith("data:text/html"))) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  });
+  return root.innerHTML;
+}
+
 function detectPageNumberForElement(doc, elNode) {
   if (!doc || !elNode) return "";
   try {
@@ -1955,7 +2028,7 @@ async function tryShowInlineEndnote({ resolvedHref, frag, linkText, targetChapte
       firstLink.remove();
     }
 
-    const cleanHtml = clone.innerHTML.trim();
+    const cleanHtml = sanitizeEndnoteHtml(clone.innerHTML.trim());
     const plainText = (clone.textContent || "").replace(/\s+/g, " ").trim();
     if (!plainText) return false;
 
@@ -2002,12 +2075,40 @@ function hideEndnotePopover() {
   }
 }
 
+function computeIframeSelectionOccurrenceIndex(doc, range, normTarget) {
+  try {
+    if (!doc?.body || !range || !normTarget) return 0;
+    const pre = doc.createRange();
+    pre.selectNodeContents(doc.body);
+    pre.setEnd(range.startContainer, range.startOffset);
+    const beforeNorm = pre.toString().replace(/\s+/g, " ").trim().toLowerCase();
+    const needle = normTarget.toLowerCase();
+    let count = 0;
+    let pos = 0;
+    while ((pos = beforeNorm.indexOf(needle, pos)) !== -1) {
+      count += 1;
+      pos += 1;
+    }
+    return count;
+  } catch (_) {
+    return 0;
+  }
+}
+
 function handleIframeSelection(win) {
+  if (state.pointerInSelectionPopover) return;
   const sel = win.getSelection();
   const text = sel ? sel.toString().trim() : "";
   if (text && text.length >= 2 && sel.rangeCount > 0) {
+    const range = sel.getRangeAt(0);
     state.selectedText = text;
-    state.selectedPageNumber = detectPageNumberForRange(win.document, sel.getRangeAt(0));
+    state.selectedPdfPage = 0;
+    state.selectedPageNumber = detectPageNumberForRange(win.document, range);
+    state.selectedOccurrenceIndex = computeIframeSelectionOccurrenceIndex(
+      win.document,
+      range,
+      text.replace(/\s+/g, " ").trim()
+    );
     el.selectionPopover.classList.remove("hidden");
   } else {
     hideSelectionPopover();
@@ -2124,10 +2225,64 @@ function applySavedHighlightsToIframe() {
     }
   }
 
-  // Sort matches from end of document to start so DOM mutations never invalidate earlier text-node offsets
-  matches.sort((a, b) => b.match.matchIdx - a.match.matchIdx);
-  for (const { ann, match } of matches) {
-    wrapHighlightSegments(doc, match.segments, ann.color || "yellow", ann.id);
+  // Check if any two annotations overlap in character offsets
+  const asc = [...matches].sort((a, b) => a.match.matchIdx - b.match.matchIdx);
+  let hasOverlap = false;
+  for (let i = 1; i < asc.length; i++) {
+    if (asc[i].match.matchIdx <= asc[i - 1].match.endIdx) {
+      hasOverlap = true;
+      break;
+    }
+  }
+
+  if (!hasOverlap) {
+    // Fast path: non-overlapping matches wrapped from end of document to start in one pass
+    matches.sort((a, b) => b.match.matchIdx - a.match.matchIdx);
+    for (const { ann, match } of matches) {
+      wrapHighlightSegments(doc, match.segments, ann.color || "yellow", ann.id);
+    }
+  } else {
+    // Overlap-safe path: split into atomic non-overlapping character runs so no highlight text is dropped
+    const len = docIndex.charMap.length;
+    const owner = new Array(len).fill(null);
+    for (const { ann, match } of asc) {
+      for (let k = match.matchIdx; k <= match.endIdx && k < len; k++) {
+        owner[k] = ann;
+      }
+    }
+    const atomicRuns = [];
+    let k = 0;
+    while (k < len) {
+      const ann = owner[k];
+      if (!ann) {
+        k += 1;
+        continue;
+      }
+      let endK = k;
+      while (endK + 1 < len && owner[endK + 1] === ann) endK += 1;
+      const segments = [];
+      let curNode = null;
+      let curStart = 0;
+      let curEnd = 0;
+      for (let j = k; j <= endK; j++) {
+        const entry = docIndex.charMap[j];
+        if (entry.node !== curNode) {
+          if (curNode) segments.push({ node: curNode, start: curStart, end: curEnd });
+          curNode = entry.node;
+          curStart = entry.offset;
+          curEnd = entry.offset + 1;
+        } else {
+          curEnd = entry.offset + 1;
+        }
+      }
+      if (curNode) segments.push({ node: curNode, start: curStart, end: curEnd });
+      atomicRuns.push({ startK: k, ann, segments });
+      k = endK + 1;
+    }
+    for (let r = atomicRuns.length - 1; r >= 0; r--) {
+      const { ann, segments } = atomicRuns[r];
+      wrapHighlightSegments(doc, segments, ann.color || "yellow", ann.id);
+    }
   }
 
   if (updatedAnyPage) {
@@ -2243,12 +2398,14 @@ function scrollToPhraseInIframe(phrase) {
 
 async function quickHighlightSelection(color) {
   if (!state.selectedText || !state.activeBook) return;
-  const ch = state.activeBook.manifest.chapters[state.currentChapterIndex];
+  const ch = state.activeBook.manifest.chapters[state.currentChapterIndex] || { href: "", title: "" };
   const payload = {
     chapter_index: state.currentChapterIndex,
-    chapter_href: ch.href,
-    chapter_title: ch.title,
+    chapter_href: ch.href || "",
+    chapter_title: ch.title || "",
     page_number: state.selectedPageNumber || "",
+    pdf_page: isActiveBookPdf() ? (state.selectedPdfPage || window.FolioPdfViewer?.getCurrentPage() || 0) : 0,
+    occurrence_index: state.selectedOccurrenceIndex || 0,
     selected_text: state.selectedText,
     note: "",
     color: color,
@@ -2319,7 +2476,7 @@ function renderSingleAnnotationCard(ann) {
   return `
     <div class="annotation-card" data-ann-card-id="${escapeHtml(ann.id)}">
       <div class="ann-header">
-        <span class="ann-chapter-tag" data-jump-ch="${ann.chapter_index}" data-jump-page="${escapeHtml(ann.page_number || "")}" data-jump-text="${escapeHtml(ann.selected_text.slice(0, 60))}">
+        <span class="ann-chapter-tag" data-jump-ch="${ann.chapter_index}" data-jump-page="${escapeHtml(ann.page_number || "")}" data-jump-pdf-page="${ann.pdf_page || 0}" data-jump-text="${escapeHtml(ann.selected_text.slice(0, 60))}">
           ${escapeHtml(chTitle)}${pageTag}
         </span>
         <span class="ann-cat-badge">
@@ -2424,77 +2581,6 @@ function renderAnnotationsList() {
   } else {
     el.annotationsList.innerHTML = filtered.map(renderSingleAnnotationCard).join("");
   }
-
-  // Event listeners
-  el.annotationsList.querySelectorAll("[data-jump-ch]").forEach((tag) => {
-    tag.addEventListener("click", () => {
-      const chIdx = parseInt(tag.dataset.jumpCh, 10);
-      const phrase = tag.dataset.jumpText;
-      if (isActiveBookPdf()) {
-        const pgMatch = (tag.dataset.jumpPage || "").match(/(\d+)/);
-        if (pgMatch) {
-          window.FolioPdfViewer?.scrollToPage(parseInt(pgMatch[1], 10));
-          return;
-        }
-        loadChapter(chIdx, phrase);
-        return;
-      }
-      if (chIdx !== state.currentChapterIndex) {
-        loadChapter(chIdx, phrase);
-      } else {
-        scrollToPhraseInIframe(phrase);
-      }
-    });
-  });
-
-  el.annotationsList.querySelectorAll("[data-edit-ann]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const ann = state.annotations.find((a) => a.id === btn.dataset.editAnn);
-      if (ann) openAnnotationEditor(ann.selected_text, ann);
-    });
-  });
-
-  el.annotationsList.querySelectorAll("[data-cite-ann]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const ann = state.annotations.find((a) => a.id === btn.dataset.citeAnn);
-      if (!ann || !state.activeBook) return;
-      const author = (state.activeBook.author || "").trim();
-      const title = (state.activeBook.title || state.activeBook.name || "").trim();
-      const loc = ann.page_number || ann.chapter_title || `Section ${(ann.chapter_index || 0) + 1}`;
-      const citation = `"${(ann.selected_text || "").trim()}" (${author ? `${author}, ` : ""}${title}, ${loc})`;
-      try {
-        await navigator.clipboard.writeText(citation);
-        showToast("Copied quote & citation to clipboard!");
-      } catch (e) {
-        showToast("Could not copy citation.");
-      }
-    });
-  });
-
-  el.annotationsList.querySelectorAll("[data-ask-ann]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const ann = state.annotations.find((a) => a.id === btn.dataset.askAnn);
-      if (ann) {
-        attachSelectionToChat(ann.selected_text);
-        switchRightTab("gemini");
-        el.chatInput.focus();
-      }
-    });
-  });
-
-  el.annotationsList.querySelectorAll("[data-del-ann]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const annId = btn.dataset.delAnn;
-      await fetch(
-        `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
-        { method: "DELETE" }
-      );
-      state.annotations = state.annotations.filter((a) => a.id !== annId);
-      renderAnnotationsList();
-      applySavedHighlightsToIframe();
-      showToast("Annotation deleted.");
-    });
-  });
 }
 
 function renderReadingReport() {
@@ -2698,7 +2784,16 @@ async function askGemini({ question = "", selectedText = "", action = "ask" }) {
     let buffer = "";
     let streamedText = "";
     let finalDone = null;
+    let streamRafId = 0;
     const contentDiv = tempEl.querySelector(".assistant-content");
+    const flushStreamPaint = () => {
+      streamRafId = 0;
+      if (contentDiv) {
+        contentDiv.style.display = "block";
+        contentDiv.innerHTML = renderMarkdown(streamedText);
+      }
+      el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
+    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -2719,6 +2814,7 @@ async function askGemini({ question = "", selectedText = "", action = "ask" }) {
             continue;
           }
           if (ev.type === "error") {
+            if (streamRafId) cancelAnimationFrame(streamRafId);
             tempEl.remove();
             if (ev.code === "MISSING_API_KEY") {
               el.settingsModal.classList.remove("hidden");
@@ -2729,11 +2825,9 @@ async function askGemini({ question = "", selectedText = "", action = "ask" }) {
             throw new Error(ev.error || "Gemini streaming error");
           } else if (ev.type === "delta" && ev.text) {
             streamedText += ev.text;
-            if (contentDiv) {
-              contentDiv.style.display = "block";
-              contentDiv.innerHTML = renderMarkdown(streamedText);
+            if (!streamRafId) {
+              streamRafId = requestAnimationFrame(flushStreamPaint);
             }
-            el.chatMessages.scrollTop = el.chatMessages.scrollHeight;
           } else if (ev.type === "done") {
             finalDone = ev;
           }
@@ -2741,6 +2835,7 @@ async function askGemini({ question = "", selectedText = "", action = "ask" }) {
       }
     }
 
+    if (streamRafId) cancelAnimationFrame(streamRafId);
     tempEl.remove();
     if (finalDone) {
       state.lastInteractionId = finalDone.interaction_id || state.lastInteractionId;
@@ -2774,20 +2869,27 @@ async function runBookSearch() {
       return;
     }
     el.bookSearchResults.innerHTML = hits
-      .map(
-        (h) => `
-        <div class="search-hit-card" data-hit-ch="${h.chapter_index}" data-hit-q="${escapeHtml(q)}">
-          <div class="search-hit-chapter">${escapeHtml(h.chapter_title)}</div>
+      .map((h) => {
+        const pgHit = (h.snippet || "").match(/\[p\.\s*(\d+)\]/i);
+        const hitPage = pgHit ? parseInt(pgHit[1], 10) : 0;
+        return `
+        <div class="search-hit-card" data-hit-ch="${h.chapter_index}" data-hit-page="${hitPage}" data-hit-q="${escapeHtml(q)}">
+          <div class="search-hit-chapter">${escapeHtml(h.chapter_title)}${hitPage ? ` · p. ${hitPage}` : ""}</div>
           <div class="search-hit-snippet">${escapeHtml(h.snippet)}</div>
         </div>
-      `
-      )
+      `;
+      })
       .join("");
 
     el.bookSearchResults.querySelectorAll(".search-hit-card").forEach((card) => {
       card.addEventListener("click", () => {
         const chIdx = parseInt(card.dataset.hitCh, 10);
-        loadChapter(chIdx, card.dataset.hitQ);
+        const hitPage = parseInt(card.dataset.hitPage || "0", 10);
+        if (isActiveBookPdf() && hitPage > 0) {
+          window.FolioPdfViewer?.scrollToPageAndHighlight(hitPage, card.dataset.hitQ);
+        } else {
+          loadChapter(chIdx, card.dataset.hitQ);
+        }
       });
     });
   } catch (e) {
@@ -2801,8 +2903,9 @@ function switchLeftTab(tabName) {
   document.querySelectorAll("[data-left-tab]").forEach((b) => {
     b.classList.toggle("active", b.dataset.leftTab === tabName);
   });
-  document.getElementById("leftTabToc").classList.toggle("active", tabName === "toc");
-  document.getElementById("leftTabSearch").classList.toggle("active", tabName === "search");
+  document.getElementById("leftTabToc")?.classList.toggle("active", tabName === "toc");
+  document.getElementById("leftTabSearch")?.classList.toggle("active", tabName === "search");
+  document.getElementById("leftTabBookmarks")?.classList.toggle("active", tabName === "bookmarks");
 }
 
 function switchRightTab(tabName) {
@@ -2828,14 +2931,137 @@ function initEventListeners() {
   const debouncedRenderLibrary = debounce(() => renderLibraryGrid(), 150);
   el.libraryFilterInput.addEventListener("input", (e) => {
     state.filterQuery = e.target.value;
+    state.displayLimit = 120;
     debouncedRenderLibrary();
   });
   if (el.libraryFolderSelect) {
     el.libraryFolderSelect.addEventListener("change", (e) => {
       state.folderFilter = e.target.value;
+      state.displayLimit = 120;
       renderLibraryGrid();
     });
   }
+
+  // Delegated click handler for library grid/list cards, tag buttons, remove buttons, and pagination
+  el.libraryGrid?.addEventListener("click", (e) => {
+    const btnMore = e.target.closest("#btnShowMoreBooks");
+    if (btnMore) {
+      state.displayLimit += 200;
+      renderLibraryGrid();
+      return;
+    }
+    const rmBookBtn = e.target.closest("[data-remove-book]");
+    if (rmBookBtn) {
+      e.stopPropagation();
+      removeBookFromLibrary(rmBookBtn.dataset.removeBook);
+      return;
+    }
+    const addTagBtn = e.target.closest(".btn-add-tag");
+    if (addTagBtn) {
+      e.stopPropagation();
+      openTagPicker(addTagBtn.dataset.bookId, addTagBtn);
+      return;
+    }
+    const rmTagBtn = e.target.closest(".btn-rm-tag");
+    if (rmTagBtn) {
+      e.stopPropagation();
+      const bid = rmTagBtn.dataset.bookId;
+      const tag = rmTagBtn.dataset.tag;
+      const book = state.books.find((b) => b.id === bid);
+      const nextTags = (book?.tags || []).filter((t) => t !== tag);
+      updateBookTags(bid, nextTags);
+      return;
+    }
+    const card = e.target.closest(".book-card, .library-list-row");
+    if (card && card.dataset.bookId) {
+      openBook(card.dataset.bookId);
+    }
+  });
+
+  // Delegated click handler for TOC items
+  el.tocList?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".toc-item");
+    if (!btn) return;
+    const idx = parseInt(btn.dataset.chIndex, 10);
+    if (!isNaN(idx)) loadChapter(idx);
+  });
+
+  // Delegated click handler for Annotations list actions
+  el.annotationsList?.addEventListener("click", async (e) => {
+    const jumpTag = e.target.closest("[data-jump-ch]");
+    if (jumpTag) {
+      const chIdx = parseInt(jumpTag.dataset.jumpCh, 10);
+      const phrase = jumpTag.dataset.jumpText || "";
+      if (isActiveBookPdf()) {
+        const pdfPg = parseInt(jumpTag.dataset.jumpPdfPage || "0", 10);
+        if (pdfPg > 0) {
+          window.FolioPdfViewer?.scrollToPageAndHighlight(pdfPg, phrase);
+          return;
+        }
+        const pgMatch = (jumpTag.dataset.jumpPage || "").match(/(\d+)/);
+        if (pgMatch) {
+          window.FolioPdfViewer?.scrollToPageAndHighlight(parseInt(pgMatch[1], 10), phrase);
+          return;
+        }
+        loadChapter(chIdx, phrase);
+        return;
+      }
+      if (chIdx !== state.currentChapterIndex) {
+        loadChapter(chIdx, phrase);
+      } else {
+        scrollToPhraseInIframe(phrase);
+      }
+      return;
+    }
+
+    const editBtn = e.target.closest("[data-edit-ann]");
+    if (editBtn) {
+      const ann = state.annotations.find((a) => a.id === editBtn.dataset.editAnn);
+      if (ann) openAnnotationEditor(ann.selected_text, ann);
+      return;
+    }
+
+    const citeBtn = e.target.closest("[data-cite-ann]");
+    if (citeBtn) {
+      const ann = state.annotations.find((a) => a.id === citeBtn.dataset.citeAnn);
+      if (!ann || !state.activeBook) return;
+      const author = (state.activeBook.author || "").trim();
+      const title = (state.activeBook.title || state.activeBook.name || "").trim();
+      const loc = ann.page_number || ann.chapter_title || `Section ${(ann.chapter_index || 0) + 1}`;
+      const citation = `"${(ann.selected_text || "").trim()}" (${author ? `${author}, ` : ""}${title}, ${loc})`;
+      try {
+        await navigator.clipboard.writeText(citation);
+        showToast("Copied quote & citation to clipboard!");
+      } catch (_) {
+        showToast("Could not copy citation.");
+      }
+      return;
+    }
+
+    const askBtn = e.target.closest("[data-ask-ann]");
+    if (askBtn) {
+      const ann = state.annotations.find((a) => a.id === askBtn.dataset.askAnn);
+      if (ann) {
+        attachSelectionToChat(ann.selected_text);
+        switchRightTab("gemini");
+        el.chatInput.focus();
+      }
+      return;
+    }
+
+    const delBtn = e.target.closest("[data-del-ann]");
+    if (delBtn && state.activeBook) {
+      const annId = delBtn.dataset.delAnn;
+      await fetch(
+        `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
+        { method: "DELETE" }
+      );
+      state.annotations = state.annotations.filter((a) => a.id !== annId);
+      renderAnnotationsList();
+      applySavedHighlightsToIframe();
+      showToast("Annotation deleted.");
+    }
+  });
 
   // Sidebars
   el.btnToggleLeftSidebar.addEventListener("click", () => {
@@ -2867,6 +3093,19 @@ function initEventListeners() {
   el.btnNextChapter.addEventListener("click", () => {
     const chapters = state.activeBook?.manifest?.chapters || [];
     if (state.currentChapterIndex < chapters.length - 1) loadChapter(state.currentChapterIndex + 1);
+  });
+
+  // Prevent touch/mouse press inside #selectionPopover from clearing selection before click fires
+  const markPopoverPointer = () => {
+    state.pointerInSelectionPopover = true;
+    setTimeout(() => {
+      state.pointerInSelectionPopover = false;
+    }, 450);
+  };
+  el.selectionPopover?.addEventListener("pointerdown", markPopoverPointer);
+  el.selectionPopover?.addEventListener("mousedown", (e) => {
+    markPopoverPointer();
+    e.preventDefault();
   });
 
   // Selection Popover Actions
@@ -2966,15 +3205,19 @@ function initEventListeners() {
 
   el.btnSaveAnnotation.addEventListener("click", async () => {
     if (!state.activeBook) return;
-    const ch = state.activeBook.manifest.chapters[state.currentChapterIndex];
+    const ch = state.activeBook.manifest.chapters[state.currentChapterIndex] || { href: "", title: "" };
     const existing = state.editingAnnotation;
     const pageVal = el.editorPageInput ? el.editorPageInput.value.trim() : "";
     const payload = {
       id: existing ? existing.id : undefined,
       chapter_index: existing ? existing.chapter_index : state.currentChapterIndex,
-      chapter_href: existing ? existing.chapter_href : ch.href,
-      chapter_title: existing ? existing.chapter_title : ch.title,
+      chapter_href: existing ? existing.chapter_href : (ch.href || ""),
+      chapter_title: existing ? existing.chapter_title : (ch.title || ""),
       page_number: pageVal || (existing ? existing.page_number : state.selectedPageNumber) || "",
+      pdf_page: existing
+        ? (existing.pdf_page || 0)
+        : (isActiveBookPdf() ? (state.selectedPdfPage || window.FolioPdfViewer?.getCurrentPage() || 0) : 0),
+      occurrence_index: existing ? (existing.occurrence_index || 0) : (state.selectedOccurrenceIndex || 0),
       selected_text: existing ? existing.selected_text : state.selectedText,
       note: el.editorNoteInput.value.trim(),
       gemini_response: existing ? existing.gemini_response : "",
@@ -3011,6 +3254,7 @@ function initEventListeners() {
   if (el.libraryTagSelect) {
     el.libraryTagSelect.addEventListener("change", (e) => {
       state.tagFilter = e.target.value;
+      state.displayLimit = 120;
       renderLibraryGrid();
     });
   }
@@ -3253,7 +3497,15 @@ async function generateArgumentMap(force = false) {
       </div>`;
     loadingCard.querySelectorAll("[data-jump-quote]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        scrollToPhraseInIframe(btn.dataset.jumpQuote);
+        const quote = btn.dataset.jumpQuote || "";
+        if (isActiveBookPdf()) {
+          const chapters = state.activeBook?.manifest?.chapters || [];
+          const curCh = chapters[state.currentChapterIndex];
+          const targetPg = window.FolioPdfViewer?.getCurrentPage() || curCh?.start_page || 1;
+          window.FolioPdfViewer?.scrollToPageAndHighlight(targetPg, quote);
+        } else {
+          scrollToPhraseInIframe(quote);
+        }
       });
     });
     loadingCard.querySelector(".btn-regen-argmap")?.addEventListener("click", () => {
@@ -3312,20 +3564,35 @@ function hideHighlightMiniToolbar() {
   state.activeMiniAnnId = "";
 }
 
+function showHighlightMiniToolbarForRect(viewportRect, annId) {
+  if (!el.highlightMiniToolbar || !viewportRect) return;
+  const centerEl = el.epubFrame?.parentElement?.parentElement;
+  if (!centerEl) return;
+  state.activeMiniAnnId = annId;
+  const centerRect = centerEl.getBoundingClientRect();
+  const toolbarW = Math.min(280, Math.max(200, centerRect.width - 16));
+  const rawTop = viewportRect.top - centerRect.top - 46;
+  const top = rawTop >= 8 ? rawTop : Math.min(centerRect.height - 54, viewportRect.bottom - centerRect.top + 8);
+  const left = Math.max(
+    8,
+    Math.min(centerRect.width - toolbarW - 8, viewportRect.left - centerRect.left)
+  );
+  el.highlightMiniToolbar.style.top = `${Math.round(top)}px`;
+  el.highlightMiniToolbar.style.left = `${Math.round(left)}px`;
+  el.highlightMiniToolbar.classList.remove("hidden");
+}
+
 function showHighlightMiniToolbar(markEl, annId) {
   if (!el.highlightMiniToolbar || !markEl) return;
-  state.activeMiniAnnId = annId;
   const markRect = markEl.getBoundingClientRect();
   const frameRect = el.epubFrame.getBoundingClientRect();
-  const centerRect = el.epubFrame.parentElement.parentElement.getBoundingClientRect();
-  const top = Math.max(8, frameRect.top - centerRect.top + markRect.top - 42);
-  const left = Math.min(
-    centerRect.width - 270,
-    Math.max(12, frameRect.left - centerRect.left + markRect.left)
-  );
-  el.highlightMiniToolbar.style.top = `${top}px`;
-  el.highlightMiniToolbar.style.left = `${left}px`;
-  el.highlightMiniToolbar.classList.remove("hidden");
+  const translatedRect = {
+    top: frameRect.top + markRect.top,
+    bottom: frameRect.top + markRect.bottom,
+    left: frameRect.left + markRect.left,
+    right: frameRect.left + markRect.right,
+  };
+  showHighlightMiniToolbarForRect(translatedRect, annId);
 }
 
 function initSidebarResizers() {
@@ -3853,6 +4120,7 @@ function initPdfAndShelfControls() {
 
   el.pdfCategorySelect?.addEventListener("change", (e) => {
     state.pdfCategoryFilter = e.target.value;
+    state.displayLimit = 120;
     renderLibraryGrid();
   });
 
