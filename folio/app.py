@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import traceback
@@ -1193,8 +1194,10 @@ async def api_book_gemini_stream(book_id: str, request: Request):
                 if code == "MISSING_API_KEY"
                 else str(err)
             )
+            print(f"Gemini stream error ({book_id}): {msg}", file=sys.stderr, flush=True)
             yield f"data: {json.dumps({'type': 'error', 'error': msg, 'code': code}, ensure_ascii=False)}\n\n"
         except Exception as exc:
+            print(f"Gemini stream exception ({book_id}): {exc}", file=sys.stderr, flush=True)
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc), 'code': 'ERROR'}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(

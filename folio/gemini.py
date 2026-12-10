@@ -40,10 +40,16 @@ def _extract_text_from_interaction(resp_json: dict) -> str:
     return "".join(texts).strip()
 
 
+_RETIRED_MODEL_REMAP = {
+    "gemini-4-argon": "gemini-4-hydrogen",
+}
+
+
 def _model_fallback_order(primary_model: str) -> list:
-    primary = primary_model or "gemini-4-hydrogen"
+    raw = (primary_model or "").strip()
+    primary = _RETIRED_MODEL_REMAP.get(raw, raw) or "gemini-4-hydrogen"
     order = [primary]
-    for m_cand in ("gemini-4-argon", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-4-carbon"):
+    for m_cand in ("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-neon", "gemini-4-carbon"):
         if m_cand not in order:
             order.append(m_cand)
     return order
@@ -69,12 +75,13 @@ def call_gemini_interactions_api(
     resp_json = None
 
     client = _get_gemini_client()
+    active_prev_id = previous_interaction_id
     for candidate_model in fallback_order:
         body = {"model": candidate_model, "input": prompt}
         if system_instruction:
             body["system_instruction"] = system_instruction
-        if previous_interaction_id:
-            body["previous_interaction_id"] = previous_interaction_id
+        if active_prev_id:
+            body["previous_interaction_id"] = active_prev_id
 
         resp = client.post(
             GEMINI_API_BASE,
@@ -86,8 +93,22 @@ def call_gemini_interactions_api(
             resp_json = resp.json()
             used_model = candidate_model
             break
+        if active_prev_id and resp.status_code in (400, 404) and "interaction" in resp.text.lower():
+            # Stale or expired previous_interaction_id — retry once without chaining
+            active_prev_id = ""
+            body.pop("previous_interaction_id", None)
+            resp = client.post(
+                GEMINI_API_BASE,
+                json=body,
+                headers={"x-goog-api-key": api_key},
+                timeout=90.0,
+            )
+            if resp.status_code == 200:
+                resp_json = resp.json()
+                used_model = candidate_model
+                break
         last_err = f"Gemini API error ({resp.status_code}): {resp.text}"
-        if resp.status_code in (429, 500, 502, 503, 504):
+        if resp.status_code in (404, 429, 500, 502, 503, 504):
             continue
         raise RuntimeError(last_err)
 
@@ -148,12 +169,13 @@ def stream_gemini_interactions_api(
     last_err = None
 
     client = _get_gemini_client()
+    active_prev_id = previous_interaction_id
     for candidate_model in fallback_order:
         body = {"model": candidate_model, "input": prompt, "stream": True}
         if system_instruction:
             body["system_instruction"] = system_instruction
-        if previous_interaction_id:
-            body["previous_interaction_id"] = previous_interaction_id
+        if active_prev_id:
+            body["previous_interaction_id"] = active_prev_id
 
         try:
             with client.stream(
@@ -163,12 +185,20 @@ def stream_gemini_interactions_api(
                 headers={"x-goog-api-key": api_key, "Accept": "text/event-stream"},
                 timeout=120.0,
             ) as resp:
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"Gemini API error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}"
+                if resp.status_code in (404, 429, 500, 502, 503, 504):
+                    err_body = resp.read().decode("utf-8", errors="replace")
+                    if active_prev_id and resp.status_code == 404 and "interaction" in err_body.lower():
+                        # Stale/expired interaction ID — fall back to non-streaming call without chaining
+                        res = call_gemini_interactions_api(prompt, system_instruction, candidate_model, "")
+                        if res["output_text"]:
+                            yield ("delta", res["output_text"])
+                        yield ("done", res)
+                        return
+                    last_err = f"Gemini API error ({resp.status_code}): {err_body}"
                     continue
                 if resp.status_code == 400:
-                    # Endpoint may not accept stream=True on this model; fall back to standard call
-                    res = call_gemini_interactions_api(prompt, system_instruction, candidate_model, previous_interaction_id)
+                    # Endpoint may not accept stream=True on this model or interaction ID expired; fall back
+                    res = call_gemini_interactions_api(prompt, system_instruction, candidate_model, active_prev_id)
                     if res["output_text"]:
                         yield ("delta", res["output_text"])
                     yield ("done", res)
