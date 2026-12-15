@@ -53,6 +53,10 @@ _ARTICLE_NAME_RE = re.compile(
     r"(?:^[a-z]+-(?:[a-z]+-|et-al-)?(?:19|20)\d{2}-| - (?:19|20)\d{2} - |^\d{4}\s+-\s+|journal|review|quarterly)",
     re.IGNORECASE,
 )
+_NUMBERED_PREFIX_RE = re.compile(
+    r"^(?:\d{1,2}|[ivxlcdm]+)[\s._-]",
+    re.IGNORECASE,
+)
 
 
 def _norm_stem(name: str) -> str:
@@ -126,6 +130,7 @@ def classify_pdf_folder(
     folder_path: str,
     pdfs: List[dict],
     ancestor_ids: set,
+    has_subfolders: bool = False,
 ) -> Tuple[str, List[dict]]:
     """
     Classifies a Drive folder's PDFs.
@@ -168,19 +173,36 @@ def classify_pdf_folder(
         return "cambridge_book_uncompiled", []
 
     # 4. General / nerd stuff folder: detect whether this folder is a chapter-split book
+    total = len(pdfs)
     front_toc_count = sum(1 for f in pdfs if _FRONT_TOC_RE.search(f.get("name") or ""))
     degruyter_count = sum(1 for f in pdfs if _DEGRUYTER_BRILL_RE.match(f.get("name") or ""))
     chapter_num_count = sum(1 for f in pdfs if _CHAPTER_NUM_RE.search(f.get("name") or ""))
     backmatter_count = sum(1 for f in pdfs if _BACKMATTER_RE.search(f.get("name") or ""))
+    chapter_like_count = sum(1 for f in pdfs if is_chapter_like_filename(f.get("name") or ""))
+    numbered_prefix_count = sum(1 for f in pdfs if _NUMBERED_PREFIX_RE.match(f.get("name") or ""))
 
-    is_chapter_folder = (
-        len(pdfs) >= 3
-        and (
-            front_toc_count >= 1
-            or degruyter_count >= 2
-            or (chapter_num_count >= 2 and (front_toc_count + backmatter_count + chapter_num_count) >= 3)
+    chapter_ratio = chapter_like_count / total
+    numbered_ratio = numbered_prefix_count / total
+    degruyter_ratio = degruyter_count / total
+
+    # Topic folders with subdirectories are almost never single chapter-split books unless
+    # an overwhelming majority of their own PDFs are chapter files.
+    if has_subfolders:
+        is_chapter_folder = total >= 3 and (
+            chapter_ratio >= 0.65
+            or (degruyter_count >= 2 and degruyter_ratio >= 0.5)
         )
-    )
+    else:
+        is_chapter_folder = total >= 3 and (
+            (degruyter_count >= 2 and degruyter_ratio >= 0.4)
+            or (
+                chapter_like_count >= 3
+                and chapter_ratio >= 0.25
+                and (front_toc_count >= 1 or chapter_num_count >= 2 or backmatter_count >= 2)
+            )
+            or (front_toc_count >= 1 and (chapter_ratio >= 0.20 or numbered_ratio >= 0.5))
+            or (chapter_num_count >= 2 and numbered_ratio >= 0.5)
+        )
 
     if is_chapter_folder:
         full_book = _pick_full_book_candidate(folder_name, pdfs)

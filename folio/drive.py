@@ -1885,13 +1885,7 @@ def _collect_scoped_pdfs_oauth() -> Tuple[Dict[str, dict], Dict[str, List[dict]]
             fid, fname, fpath, src_root, anc = queue.pop(0)
             if fid in scoped_folders:
                 continue
-            scoped_folders[fid] = {
-                "id": fid,
-                "name": fname,
-                "folder_path": fpath,
-                "source_root": src_root,
-                "ancestors": set(anc),
-            }
+            valid_children = []
             for cid in children_map.get(fid, []):
                 cinfo = all_folders.get(cid)
                 if not cinfo:
@@ -1899,6 +1893,16 @@ def _collect_scoped_pdfs_oauth() -> Tuple[Dict[str, dict], Dict[str, List[dict]]
                 cname = (cinfo.get("name") or "").strip()
                 if cid in IGNORED_FOLDER_IDS or cname.lower() in IGNORED_FOLDER_NAMES:
                     continue
+                valid_children.append((cid, cname))
+            scoped_folders[fid] = {
+                "id": fid,
+                "name": fname,
+                "folder_path": fpath,
+                "source_root": src_root,
+                "ancestors": set(anc),
+                "has_subfolders": bool(valid_children),
+            }
+            for cid, cname in valid_children:
                 cpath = f"{fpath} / {cname}" if fpath else cname
                 queue.append((cid, cname, cpath, src_root, anc | {cid}))
 
@@ -1971,6 +1975,7 @@ def _collect_scoped_pdfs_gdrive() -> Tuple[Dict[str, dict], Dict[str, List[dict]
                     "folder_path": fpath,
                     "source_root": src_root,
                     "ancestors": set(anc),
+                    "has_subfolders": False,
                 }
                 items = fut.result() or []
                 for it in items:
@@ -1982,6 +1987,7 @@ def _collect_scoped_pdfs_gdrive() -> Tuple[Dict[str, dict], Dict[str, List[dict]
                     if mime == "application/vnd.google-apps.folder":
                         if iid in IGNORED_FOLDER_IDS or iname.lower() in IGNORED_FOLDER_NAMES:
                             continue
+                        scoped_folders[fid]["has_subfolders"] = True
                         cpath = f"{fpath} / {iname}" if fpath else iname
                         frontier.append((iid, iname, cpath, src_root, anc | {iid}))
                     elif mime == "application/pdf" or iname.lower().endswith(".pdf"):
@@ -2049,7 +2055,9 @@ def sync_pdfs_from_drive() -> dict:
                 # Clean display folder path (strip leading "nerd stuff / " to match EPUB style)
                 display_path = re.sub(r"^nerd stuff\s*/\s*", "", fpath, flags=re.IGNORECASE).strip()
 
-                status, kept = classify_pdf_folder(fid, fname, fpath, pdfs, anc)
+                status, kept = classify_pdf_folder(
+                    fid, fname, fpath, pdfs, anc, has_subfolders=bool(fmeta.get("has_subfolders"))
+                )
 
                 if status in ("cambridge_book_uncompiled", "chapter_book_uncompiled"):
                     uncompiled_ids.add(fid)
