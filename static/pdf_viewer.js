@@ -8,7 +8,14 @@
     window.pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdf.worker.min.js";
   }
 
-  const EVICT_RADIUS = 11;
+  const IS_COMPACT_DEVICE =
+    (typeof navigator !== "undefined" &&
+      ((navigator.maxTouchPoints > 0 && Math.min(screen.width || 9999, screen.height || 9999) <= 1280) ||
+        (navigator.deviceMemory && navigator.deviceMemory <= 4))) ||
+    false;
+  const EVICT_RADIUS = IS_COMPACT_DEVICE ? 3 : 6;
+  const MAX_CONCURRENT_RENDERS = IS_COMPACT_DEVICE ? 2 : 3;
+  const MAX_CANVAS_PIXELS = IS_COMPACT_DEVICE ? 3_500_000 : 8_000_000;
 
   const pdfState = {
     bookId: "",
@@ -22,6 +29,7 @@
     currentPage: 1,
     renderedPages: new Set(),
     renderingPages: new Set(),
+    renderQueue: new Set(),
     renderTasks: new Map(),
     renderGen: 0,
     observer: null,
@@ -144,6 +152,7 @@
   }
 
   function _cancelAllRenderTasks() {
+    pdfState.renderQueue.clear();
     for (const task of pdfState.renderTasks.values()) {
       try {
         task.cancel();
@@ -162,6 +171,7 @@
 
   function _evictPageSlot(pno) {
     const { wrap } = _els();
+    pdfState.renderQueue.delete(pno);
     const task = pdfState.renderTasks.get(pno);
     if (task) {
       try {
@@ -182,13 +192,16 @@
     slot.innerHTML = `<div class="pdf-page-badge">${formatPrintedPageLabel(pno)}</div>`;
   }
 
-  function _evictFarPages(anchorPage) {
-    if (!pdfState.renderedPages.size) return;
-    const toEvict = [];
+  function _evictFarPages(anchorPage, radius = EVICT_RADIUS) {
+    const toEvict = new Set();
     for (const pno of pdfState.renderedPages) {
-      if (Math.abs(pno - anchorPage) > EVICT_RADIUS) {
-        toEvict.push(pno);
-      }
+      if (Math.abs(pno - anchorPage) > radius) toEvict.add(pno);
+    }
+    for (const pno of pdfState.renderingPages) {
+      if (Math.abs(pno - anchorPage) > radius) toEvict.add(pno);
+    }
+    for (const pno of pdfState.renderQueue) {
+      if (Math.abs(pno - anchorPage) > radius) pdfState.renderQueue.delete(pno);
     }
     for (const pno of toEvict) {
       _evictPageSlot(pno);
@@ -265,14 +278,42 @@
         for (const entry of entries) {
           if (entry.isIntersecting) {
             const pno = parseInt(entry.target.dataset.pageNumber, 10);
-            if (pno) _renderPage(pno);
+            if (pno) _enqueueRenderPage(pno);
           }
         }
       },
-      { root: scroll, rootMargin: "700px 0px" }
+      { root: scroll, rootMargin: IS_COMPACT_DEVICE ? "350px 0px" : "600px 0px" }
     );
 
     wrap.querySelectorAll(".pdf-page-slot").forEach((slot) => pdfState.observer.observe(slot));
+  }
+
+  function _enqueueRenderPage(pageNum) {
+    if (!pdfState.doc || pdfState.renderedPages.has(pageNum) || pdfState.renderingPages.has(pageNum)) {
+      return;
+    }
+    pdfState.renderQueue.add(pageNum);
+    _drainRenderQueue();
+  }
+
+  function _drainRenderQueue() {
+    if (!pdfState.doc) return;
+    while (pdfState.renderingPages.size < MAX_CONCURRENT_RENDERS && pdfState.renderQueue.size > 0) {
+      // Pick the queued page closest to currentPage
+      let bestPage = null;
+      let bestDist = Infinity;
+      for (const pno of pdfState.renderQueue) {
+        const d = Math.abs(pno - pdfState.currentPage);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPage = pno;
+        }
+      }
+      if (bestPage === null) break;
+      pdfState.renderQueue.delete(bestPage);
+      if (bestDist > EVICT_RADIUS) continue;
+      _renderPage(bestPage);
+    }
   }
 
   async function _renderPage(pageNum) {
@@ -285,13 +326,19 @@
 
     const myGen = pdfState.renderGen;
     pdfState.renderingPages.add(pageNum);
+    let canvas = null;
+    let completed = false;
     try {
       const page = await pdfState.doc.getPage(pageNum);
       if (myGen !== pdfState.renderGen || !pdfState.doc) return;
 
       const viewport = page.getViewport({ scale: pdfState.scale });
-      // Cap DPR on very dense displays so mobile/tablet GPU RAM stays lean
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      // Cap DPR and total pixel area so mobile/tablet GPU RAM never exhausts
+      let dpr = Math.min(window.devicePixelRatio || 1, IS_COMPACT_DEVICE ? 1.5 : 2);
+      const rawPixels = Math.max(1, viewport.width * viewport.height);
+      if (rawPixels * dpr * dpr > MAX_CANVAS_PIXELS) {
+        dpr = Math.max(0.75, Math.sqrt(MAX_CANVAS_PIXELS / rawPixels));
+      }
 
       slot.style.width = `${Math.round(viewport.width)}px`;
       slot.style.height = `${Math.round(viewport.height)}px`;
@@ -299,15 +346,16 @@
       slot.style.setProperty("--scale-factor", String(pdfState.scale));
       slot.innerHTML = "";
 
-      const canvas = document.createElement("canvas");
+      canvas = document.createElement("canvas");
       canvas.className = "pdf-page-canvas";
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
+      canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+      canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
       canvas.style.width = `${viewport.width}px`;
       canvas.style.height = `${viewport.height}px`;
       slot.appendChild(canvas);
 
       const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) throw new Error("Canvas 2D context unavailable");
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       const renderTask = page.render({ canvasContext: ctx, viewport });
       pdfState.renderTasks.set(pageNum, renderTask);
@@ -349,6 +397,7 @@
       badge.textContent = formatPrintedPageLabel(pageNum);
       slot.appendChild(badge);
 
+      completed = true;
       pdfState.renderedPages.add(pageNum);
       _applyHighlightsToPage(pageNum, slot, textLayerDiv, hlLayerDiv);
 
@@ -369,8 +418,13 @@
         console.warn(`PDF page ${pageNum} render error:`, err);
       }
     } finally {
+      if (!completed && canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       pdfState.renderTasks.delete(pageNum);
       pdfState.renderingPages.delete(pageNum);
+      _drainRenderQueue();
     }
   }
 
@@ -733,9 +787,9 @@
       });
       pdfState.currentPage = clamped;
       _updateToolbar();
-      _renderPage(clamped);
-      if (clamped + 1 <= pdfState.pageCount) _renderPage(clamped + 1);
       _evictFarPages(clamped);
+      _enqueueRenderPage(clamped);
+      if (clamped + 1 <= pdfState.pageCount) _enqueueRenderPage(clamped + 1);
       if (typeof pdfState.callbacks.onPageChange === "function") {
         pdfState.callbacks.onPageChange(clamped, pdfState.pageCount);
       }
@@ -990,6 +1044,19 @@
       pdfState.resizeObserver = new ResizeObserver(handleContainerResize);
       pdfState.resizeObserver.observe(scroll);
     }
+
+    // Reclaim GPU canvas memory when backgrounded; re-render current page & highlights on resume
+    document.addEventListener("visibilitychange", () => {
+      if (!pdfState.doc) return;
+      if (document.hidden) {
+        _evictFarPages(pdfState.currentPage, 1);
+      } else {
+        const cur = pdfState.currentPage;
+        _enqueueRenderPage(cur);
+        if (cur + 1 <= pdfState.pageCount) _enqueueRenderPage(cur + 1);
+        refreshHighlights();
+      }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", _bindControlsOnce);
