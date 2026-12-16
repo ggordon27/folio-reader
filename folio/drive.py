@@ -81,6 +81,7 @@ _META_ENRICH_RUNNING = False
 
 _BOOK_LOCKS_GUARD = threading.Lock()
 _BOOK_DOWNLOAD_LOCKS: Dict[str, threading.Lock] = {}
+_BOOK_SYNC_LOCKS: Dict[str, threading.Lock] = {}
 
 _AUTO_SYNC_TIMERS: Dict[str, threading.Timer] = {}
 _AUTO_SYNC_LOCK = threading.Lock()
@@ -92,6 +93,15 @@ def _get_book_lock(book_id: str) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _BOOK_DOWNLOAD_LOCKS[book_id] = lock
+        return lock
+
+
+def _get_book_sync_lock(book_id: str) -> threading.Lock:
+    with _BOOK_LOCKS_GUARD:
+        lock = _BOOK_SYNC_LOCKS.get(book_id)
+        if lock is None:
+            lock = threading.Lock()
+            _BOOK_SYNC_LOCKS[book_id] = lock
         return lock
 
 
@@ -164,12 +174,22 @@ def drive_rest_download(file_id: str, out_path: Path):
     token = get_drive_access_token()
     url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
     client = _get_drive_client()
-    with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}, timeout=120.0) as resp:
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Google Drive download error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}")
-        with out_path.open("wb") as f:
-            for chunk in resp.iter_bytes(chunk_size=65536):
-                f.write(chunk)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}, timeout=120.0) as resp:
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Google Drive download error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}")
+            with tmp_path.open("wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    f.write(chunk)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def drive_rest_upload_file(
@@ -236,9 +256,13 @@ def drive_rest_search_epubs() -> list:
     return files
 
 
-def drive_rest_find_by_name(name: str) -> str:
+def drive_rest_find_by_name(name: str, parent_id: str = "") -> str:
     safe_name = name.replace("'", "\\'")
-    params = {"q": f"trashed = false and name = '{safe_name}'", "fields": "files(id)", "pageSize": "1"}
+    q = f"trashed = false and name = '{safe_name}'"
+    if parent_id:
+        safe_parent = parent_id.replace("'", "\\'")
+        q += f" and '{safe_parent}' in parents"
+    params = {"q": q, "fields": "files(id)", "pageSize": "1"}
     data = drive_rest_json("https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params))
     files = data.get("files") or []
     return files[0]["id"] if files else ""
@@ -658,6 +682,15 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                             SET title = COALESCE(NULLIF(?, ''), title),
                                 author = COALESCE(NULLIF(?, ''), author),
                                 publisher = COALESCE(NULLIF(?, ''), publisher),
+                                pub_year = COALESCE(NULLIF(?, ''), pub_year),
+                                entry_type = COALESCE(NULLIF(?, ''), entry_type),
+                                container_title = COALESCE(NULLIF(?, ''), container_title),
+                                volume = COALESCE(NULLIF(?, ''), volume),
+                                issue = COALESCE(NULLIF(?, ''), issue),
+                                pages = COALESCE(NULLIF(?, ''), pages),
+                                place = COALESCE(NULLIF(?, ''), place),
+                                doi = COALESCE(NULLIF(?, ''), doi),
+                                isbn = COALESCE(NULLIF(?, ''), isbn),
                                 cover_href = ?,
                                 downloaded = 1, meta_verified = 1, last_opened_at = ?, manifest_json = ?,
                                 chapter_count = ?, total_words = ?, last_chapter_title = ?, progress_percent = ?,
@@ -668,6 +701,15 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                                 manifest["title"],
                                 manifest["author"],
                                 manifest["publisher"],
+                                manifest.get("pub_year", ""),
+                                manifest.get("entry_type", ""),
+                                manifest.get("container_title", ""),
+                                manifest.get("volume", ""),
+                                manifest.get("issue", ""),
+                                manifest.get("pages", ""),
+                                manifest.get("place", ""),
+                                manifest.get("doi", ""),
+                                manifest.get("isbn", ""),
                                 manifest["cover_href"],
                                 now_iso,
                                 json.dumps(manifest),
@@ -736,7 +778,14 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                         conn.execute(
                             """
                             UPDATE books
-                            SET title = ?, author = ?, publisher = ?, cover_href = ?, opf_dir = ?,
+                            SET title = COALESCE(NULLIF(?, ''), title),
+                                author = COALESCE(NULLIF(?, ''), author),
+                                publisher = COALESCE(NULLIF(?, ''), publisher),
+                                pub_year = COALESCE(NULLIF(?, ''), pub_year),
+                                entry_type = COALESCE(NULLIF(?, ''), entry_type),
+                                doi = COALESCE(NULLIF(?, ''), doi),
+                                isbn = COALESCE(NULLIF(?, ''), isbn),
+                                cover_href = ?, opf_dir = ?,
                                 parent_folder_id = COALESCE(NULLIF(?, ''), parent_folder_id),
                                 downloaded = 1, meta_verified = 1, last_opened_at = ?, manifest_json = ?,
                                 chapter_count = ?, total_words = ?, last_chapter_title = ?, progress_percent = ?
@@ -746,6 +795,10 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                                 manifest["title"],
                                 manifest["author"],
                                 manifest["publisher"],
+                                manifest.get("pub_year", ""),
+                                manifest.get("entry_type", "book"),
+                                manifest.get("doi", ""),
+                                manifest.get("isbn", ""),
                                 manifest["cover_href"],
                                 manifest["opf_dir"],
                                 parent_folder_id,
@@ -1557,6 +1610,11 @@ def try_import_annotations_from_drive(book_id: str, epub_name: str):
 
 def sync_annotations_to_drive(book_id: str) -> dict:
     """Uploads or updates companion .annotations.json and - Notes.md on Google Drive."""
+    with _get_book_sync_lock(book_id):
+        return _sync_annotations_to_drive_locked(book_id)
+
+
+def _sync_annotations_to_drive_locked(book_id: str) -> dict:
     conn = get_db()
     try:
         book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -1605,22 +1663,23 @@ def sync_annotations_to_drive(book_id: str) -> dict:
         md_bytes = md_text.encode("utf-8")
 
         if has_drive_oauth():
-            drive_json_id = book.get("annotations_drive_id") or drive_rest_find_by_name(json_filename)
+            drive_json_id = book.get("annotations_drive_id") or drive_rest_find_by_name(json_filename, parent_id=parent_id)
             up_res = drive_rest_upload_file(
                 json_filename, json_bytes, "application/json", parent_id=parent_id, existing_id=drive_json_id
             )
             drive_json_id = up_res.get("id", drive_json_id)
-            md_id = drive_rest_find_by_name(md_filename)
-            drive_rest_upload_file(
+            md_id = book.get("md_drive_id") or drive_rest_find_by_name(md_filename, parent_id=parent_id)
+            md_res = drive_rest_upload_file(
                 md_filename, md_bytes, "text/markdown", parent_id=parent_id, existing_id=md_id
             )
+            md_id = md_res.get("id", md_id)
             now_iso = datetime.now(timezone.utc).isoformat()
             conn = get_db()
             try:
                 with conn:
                     conn.execute(
-                        "UPDATE books SET annotations_drive_id = ?, last_synced_at = ? WHERE id = ?",
-                        (drive_json_id, now_iso, book_id),
+                        "UPDATE books SET annotations_drive_id = ?, md_drive_id = ?, last_synced_at = ?, annotations_dirty_at = '' WHERE id = ?",
+                        (drive_json_id, md_id, now_iso, book_id),
                     )
             finally:
                 conn.close()
@@ -1628,6 +1687,7 @@ def sync_annotations_to_drive(book_id: str) -> dict:
                 "status": "synced",
                 "synced_via": "Google Drive OAuth",
                 "annotations_drive_id": drive_json_id,
+                "md_drive_id": md_id,
                 "json_filename": json_filename,
                 "md_filename": md_filename,
                 "count": len(annotations),
@@ -1722,8 +1782,8 @@ def sync_annotations_to_drive(book_id: str) -> dict:
         try:
             with conn:
                 conn.execute(
-                    "UPDATE books SET annotations_drive_id = ?, last_synced_at = ? WHERE id = ?",
-                    (drive_json_id, now_iso, book_id),
+                    "UPDATE books SET annotations_drive_id = ?, md_drive_id = COALESCE(NULLIF(?, ''), md_drive_id), last_synced_at = ?, annotations_dirty_at = '' WHERE id = ?",
+                    (drive_json_id, md_drive_id, now_iso, book_id),
                 )
         finally:
             conn.close()
@@ -1790,8 +1850,8 @@ def schedule_book_auto_sync(book_id: str, delay_seconds: float = 15.0):
             _AUTO_SYNC_TIMERS.pop(book_id, None)
         try:
             sync_annotations_to_drive(book_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Auto-sync warning ({book_id}): {exc}", flush=True)
 
     with _AUTO_SYNC_LOCK:
         prev = _AUTO_SYNC_TIMERS.get(book_id)
@@ -1809,7 +1869,9 @@ def sync_dirty_books_to_drive() -> int:
         rows = conn.execute(
             """
             SELECT b.id FROM books b
-            WHERE EXISTS (
+            WHERE (b.annotations_dirty_at IS NOT NULL AND b.annotations_dirty_at != ''
+                   AND (b.last_synced_at IS NULL OR b.last_synced_at = '' OR b.annotations_dirty_at > b.last_synced_at))
+               OR EXISTS (
                 SELECT 1 FROM annotations a
                 WHERE a.book_id = b.id
                   AND (b.last_synced_at IS NULL OR b.last_synced_at = '' OR a.updated_at > b.last_synced_at)
@@ -1825,8 +1887,8 @@ def sync_dirty_books_to_drive() -> int:
         try:
             sync_annotations_to_drive(bid)
             synced += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Periodic sync warning ({bid}): {exc}", flush=True)
     return synced
 
 

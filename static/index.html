@@ -9,7 +9,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
   <title>Folio — Google Drive EPUB & PDF Reader & Gemini Companion</title>
   <link rel="stylesheet" href="/vendor/pdf_viewer.min.css" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=14" />
 </head>
 <body>
   <!-- TOP HEADER BAR -->
@@ -104,8 +104,14 @@
             <button id="btnExportMd" class="menu-item-btn" title="Download Markdown Notes">
               📝 Download Markdown (.md)
             </button>
+            <button id="btnOpenBookMeta" class="menu-item-btn" title="Edit bibliographic metadata, DOI lookup, and citation info">
+              🧾 Citation Metadata / DOI
+            </button>
             <button id="btnExportBib" class="menu-item-btn" title="Download BibTeX Citation (.bib)">
               📚 Download BibTeX (.bib)
+            </button>
+            <button id="btnExportCsl" class="menu-item-btn" title="Download CSL-JSON for Zotero / Pandoc (.csl.json)">
+              📑 Download CSL-JSON (Zotero)
             </button>
             <button id="btnExportGdoc" class="menu-item-btn" title="Export Notes to a Google Doc in Drive">
               📄 Export to Google Doc
@@ -129,8 +135,12 @@
         <button data-theme-val="dark" class="theme-dot theme-dot-dark" title="Night Dark"></button>
       </div>
 
-      <!-- Gemini API Status / Settings -->
-      <button id="btnOpenCompare" class="btn btn-ghost btn-sm" title="Compare concepts across two books with Gemini">
+      <!-- Research Workbench & Compare -->
+      <button id="btnOpenWorkbench" class="btn btn-ghost btn-sm" title="Concept Ledger &amp; Research Projects Workbench">
+        🧭 Workbench
+      </button>
+
+      <button id="btnOpenCompare" class="btn btn-ghost btn-sm" title="Compare concepts across books with Gemini">
         ⚖️ Compare
       </button>
 
@@ -342,6 +352,7 @@
               Page <input id="pdfPageInput" type="number" min="1" value="1" class="pdf-page-input" /> of <span id="pdfPageTotal">1</span>
             </span>
             <button id="btnPdfNextPage" class="btn btn-xs btn-ghost" title="Next Page">▶</button>
+            <button id="btnPdfPageOffset" class="btn btn-xs btn-ghost" title="Set printed book page number for current PDF page (for accurate citations)">№ Printed Page</button>
           </div>
           <div class="pdf-zoom-group">
             <button id="btnPdfZoomOut" class="btn btn-xs btn-ghost" title="Zoom Out">−</button>
@@ -442,6 +453,12 @@
               Clear
             </button>
           </div>
+          <div class="gemini-lens-bar" style="display:flex; flex-wrap:wrap; gap:4px; margin-top:6px;">
+            <button type="button" class="btn btn-xs btn-ghost" data-lens-prompt="Identify the organizing dualisms, binaries, or residual categories in this chapter/passage, and note where the argument exhibits conceptual tension or drift.">🔎 Dualisms</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-lens-prompt="Audit the empirical and theoretical warrant of this chapter/passage: what evidence supports the main claims, what assumptions are unstated, and what are the evidentiary limits?">⚖️ Audit Warrant</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-lens-prompt="Map all scholarly interlocutors, theoretical foils, and historiographical debates invoked in this chapter/passage, noting how the author positions their intervention against each.">🕸️ Interlocutors</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-lens-prompt="Extract a concise Markdown table of the key concepts, definitions, and operationalizations introduced or mobilized in this chapter/passage, with brief verbatim quotes.">📖 Definitions Table</button>
+          </div>
         </div>
 
         <!-- Active Selected Passage Banner inside Chat -->
@@ -539,6 +556,10 @@
             <label for="editorPageInput" style="font-size:11px; color:var(--text-muted); font-weight:600;">Citation Page:</label>
             <input type="text" id="editorPageInput" style="flex:1; padding:4px 8px; border:1px solid var(--border-color); border-radius:5px; font-size:12px; background:var(--bg-app); color:var(--text-main);" placeholder="e.g. p. 2 or pp. 1–2" />
           </div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+            <label for="editorConceptTagsInput" style="font-size:11px; color:var(--text-muted); font-weight:600;">#Concept Tags:</label>
+            <input type="text" id="editorConceptTagsInput" style="flex:1; padding:4px 8px; border:1px solid var(--border-color); border-radius:5px; font-size:12px; background:var(--bg-app); color:var(--text-main);" placeholder="e.g. productivism, mediation, crisis" />
+          </div>
           <div class="editor-actions">
             <button id="btnSaveAnnotation" class="btn btn-primary btn-sm">Save Highlight</button>
           </div>
@@ -555,11 +576,16 @@
             <span>Organizes Critical Points, Critiques, Definitions, Significant Points & Concerns</span>
           </div>
           <div class="report-toolbar-actions">
+            <select id="selectReportTemplate" class="select-compact" title="AI Synthesis Report Template" style="max-width: 175px;">
+              <option value="synthesis">Color-Coded Synthesis</option>
+              <option value="abductive_source_note">Abductive Source Note</option>
+              <option value="symptomatic_critique">Symptomatic / Critical Audit</option>
+            </select>
             <button id="btnGenStructuredReport" class="btn btn-secondary btn-xs" title="Instantly compile all highlights into structured sections by color category">
-              ⚡ Compile by Category
+              ⚡ Compile
             </button>
-            <button id="btnGenGeminiReport" class="btn btn-primary btn-xs" title="Use Gemini to synthesize an executive reading report from your color-coded highlights">
-              ✨ AI Synthesis Report
+            <button id="btnGenGeminiReport" class="btn btn-primary btn-xs" title="Use Gemini to synthesize the selected report template from your highlights">
+              ✨ Generate AI
             </button>
             <button id="btnCopyReport" class="btn btn-ghost btn-xs" title="Copy Report Markdown">
               Copy .md
@@ -687,6 +713,9 @@
         <button id="btnCloseCompare" class="btn-close-xs">×</button>
       </div>
       <div class="modal-body">
+        <div class="form-group" style="margin-bottom:8px;">
+          <input type="text" id="compareBookSearch" placeholder="Filter all library books by title or author..." />
+        </div>
         <div class="compare-selectors">
           <div class="form-group">
             <label for="compareBookA">Book A</label>
@@ -701,8 +730,12 @@
           <label for="compareTopicInput">Concept, Argument, or Question</label>
           <input type="text" id="compareTopicInput" placeholder="e.g., social reproduction, logistics, primitive accumulation, sovereignty..." />
         </div>
-        <div style="display:flex; justify-content:flex-end; margin-bottom:12px;">
-          <button id="btnRunCompare" class="btn btn-primary">✨ Compare Concepts</button>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
+          <div id="compareSaveProjectRow" class="hidden" style="display:flex; align-items:center; gap:6px;">
+            <select id="compareTargetProject" class="select-compact" style="max-width:200px;"></select>
+            <button type="button" id="btnSaveCompareToProject" class="btn btn-secondary btn-sm">💾 Save to Project</button>
+          </div>
+          <button id="btnRunCompare" class="btn btn-primary" style="margin-left:auto;">✨ Compare Concepts</button>
         </div>
         <div id="compareResultBox" class="compare-result-box hidden"></div>
       </div>
@@ -751,11 +784,148 @@
     </div>
   </div>
 
+  <!-- MODAL: BOOK BIBLIOGRAPHIC METADATA & DOI LOOKUP -->
+  <div id="bookMetaModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="bookMetaTitle">
+    <div class="modal-card" style="max-width: 580px;">
+      <div class="modal-header">
+        <h2 id="bookMetaTitle">🧾 Bibliographic Metadata &amp; Citation</h2>
+        <button id="btnCloseBookMeta" class="btn-close-xs" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="metaInputDoi">DOI (CrossRef Auto-Fill)</label>
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="metaInputDoi" placeholder="10.1017/..." style="flex:1;" />
+            <button type="button" id="btnLookupDoi" class="btn btn-secondary btn-sm">🔍 Lookup DOI</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="metaInputTitle">Title</label>
+          <input type="text" id="metaInputTitle" placeholder="Full title" />
+        </div>
+        <div style="display:grid; grid-template-columns: 2fr 1fr 1fr; gap:10px;">
+          <div class="form-group">
+            <label for="metaInputAuthor">Author(s)</label>
+            <input type="text" id="metaInputAuthor" placeholder="First Last, First Last" />
+          </div>
+          <div class="form-group">
+            <label for="metaInputYear">Pub. Year</label>
+            <input type="text" id="metaInputYear" placeholder="2026" maxlength="10" />
+          </div>
+          <div class="form-group">
+            <label for="metaSelectType">Entry Type</label>
+            <select id="metaSelectType">
+              <option value="book">Book</option>
+              <option value="article">Journal Article</option>
+              <option value="incollection">Book Chapter</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+          <div class="form-group">
+            <label for="metaInputPublisher">Publisher</label>
+            <input type="text" id="metaInputPublisher" placeholder="Verso Books" />
+          </div>
+          <div class="form-group">
+            <label for="metaInputPlace">Place</label>
+            <input type="text" id="metaInputPlace" placeholder="London" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="metaInputContainer">Journal / Edited Volume Title</label>
+          <input type="text" id="metaInputContainer" placeholder="Journal name or edited collection title" />
+        </div>
+        <div style="display:grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap:10px;">
+          <div class="form-group">
+            <label for="metaInputVolume">Vol.</label>
+            <input type="text" id="metaInputVolume" placeholder="42" />
+          </div>
+          <div class="form-group">
+            <label for="metaInputIssue">No.</label>
+            <input type="text" id="metaInputIssue" placeholder="3" />
+          </div>
+          <div class="form-group">
+            <label for="metaInputPages">Pages</label>
+            <input type="text" id="metaInputPages" placeholder="12–45" />
+          </div>
+          <div class="form-group">
+            <label for="metaInputIsbn">ISBN</label>
+            <input type="text" id="metaInputIsbn" placeholder="978..." />
+          </div>
+        </div>
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+          <div class="form-group">
+            <label for="metaInputEdition">Edition</label>
+            <input type="text" id="metaInputEdition" placeholder="2nd ed." />
+          </div>
+          <div class="form-group">
+            <label for="metaInputPageOffset">PDF Printed-Page Offset</label>
+            <input type="number" id="metaInputPageOffset" value="0" />
+          </div>
+        </div>
+        <div id="metaChicagoPreview" class="muted-hint" style="margin-top:6px; padding:8px 10px; border-radius:8px; background:var(--bg-subtle, rgba(0,0,0,0.04)); font-size:12px;"></div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+          <button type="button" id="btnCancelBookMeta" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="button" id="btnSaveBookMeta" class="btn btn-primary btn-sm">Save Metadata</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RESEARCH WORKBENCH (CONCEPT LEDGER & PERSISTENT PROJECTS) -->
+  <div id="workbenchModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="workbenchTitle">
+    <div class="modal-card" style="max-width: 860px; max-height: 86vh; display:flex; flex-direction:column;">
+      <div class="modal-header">
+        <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+          <h2 id="workbenchTitle" style="margin:0;">🧭 Research Workbench</h2>
+          <div class="sidebar-tabs" style="border:none; padding:0; gap:4px;">
+            <button type="button" class="sidebar-tab active" data-wb-tab="concepts"># Concept Ledger</button>
+            <button type="button" class="sidebar-tab" data-wb-tab="projects">📁 Research Projects</button>
+          </div>
+        </div>
+        <button id="btnCloseWorkbench" class="btn-close-xs" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body" style="overflow-y:auto; flex:1;">
+        <!-- TAB 1: CONCEPT LEDGER -->
+        <div id="wbPanelConcepts">
+          <div style="display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+            <input type="text" id="wbConceptFilter" placeholder="Filter #concepts..." style="flex:1; min-width:160px; padding:6px 10px; border:1px solid var(--border-color); border-radius:8px; background:var(--bg-app); color:var(--text-main);" />
+            <select id="wbConceptColor" class="select-compact">
+              <option value="">All Colors</option>
+              <option value="blue">Blue — Critical</option>
+              <option value="yellow">Yellow — Significant</option>
+              <option value="red">Red — Critique</option>
+              <option value="green">Green — Definition</option>
+              <option value="grey">Grey — Concern</option>
+            </select>
+            <button type="button" id="btnExportConceptMd" class="btn btn-secondary btn-sm hidden">📝 Export Concept (.md)</button>
+          </div>
+          <div id="wbConceptChips" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px;"></div>
+          <div id="wbConceptEntries" class="annotations-list" style="max-height:48vh; overflow-y:auto;"></div>
+        </div>
+
+        <!-- TAB 2: RESEARCH PROJECTS -->
+        <div id="wbPanelProjects" class="hidden">
+          <div style="display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap;">
+            <input type="text" id="wbNewProjectName" placeholder="New project name (e.g., Energy Economy Essay)..." style="flex:1; min-width:200px; padding:6px 10px; border:1px solid var(--border-color); border-radius:8px; background:var(--bg-app); color:var(--text-main);" />
+            <button type="button" id="btnCreateProject" class="btn btn-primary btn-sm">+ New Project</button>
+          </div>
+          <div style="display:grid; grid-template-columns: 230px 1fr; gap:14px; min-height:360px;">
+            <div id="wbProjectsList" style="border-right:1px solid var(--border-color); padding-right:10px; overflow-y:auto; max-height:54vh;"></div>
+            <div id="wbProjectDetail" style="overflow-y:auto; max-height:54vh;">
+              <p class="muted-hint">Select or create a Research Project to group sources, save Gemini comparisons &amp; memos, and export a complete Markdown + BibTeX + CSL-JSON ZIP dossier.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast notification container -->
-  <div id="toastContainer" class="toast-container"></div>
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="/vendor/pdf.min.js"></script>
-  <script src="/pdf_viewer.js?v=12"></script>
-  <script src="/app.js?v=12"></script>
+  <script src="/pdf_viewer.js?v=14"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>

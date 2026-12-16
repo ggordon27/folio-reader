@@ -6,28 +6,56 @@ import hashlib
 import hmac
 import os
 import secrets
+import threading
 import time
+from typing import Optional
 
 from fastapi import Request
 
 from .db import get_setting, set_setting
+
+_AUTH_CACHE_LOCK = threading.Lock()
+_CACHED_PASSCODE: Optional[str] = None
+_CACHED_SESSION_SECRET: Optional[bytes] = None
+
+
+def invalidate_auth_cache():
+    global _CACHED_PASSCODE, _CACHED_SESSION_SECRET
+    with _AUTH_CACHE_LOCK:
+        _CACHED_PASSCODE = None
+        _CACHED_SESSION_SECRET = None
 
 
 def get_active_passcode() -> str:
     env_pc = os.environ.get("FOLIO_PASSCODE", "").strip()
     if env_pc:
         return env_pc
-    return get_setting("folio_passcode", "").strip()
+    global _CACHED_PASSCODE
+    with _AUTH_CACHE_LOCK:
+        if _CACHED_PASSCODE is not None:
+            return _CACHED_PASSCODE
+    val = get_setting("folio_passcode", "").strip()
+    with _AUTH_CACHE_LOCK:
+        _CACHED_PASSCODE = val
+    return val
 
 
 def _get_session_secret() -> bytes:
-    secret = os.environ.get("FOLIO_SESSION_SECRET", "").strip()
-    if not secret:
-        secret = get_setting("folio_session_secret", "").strip()
+    env_secret = os.environ.get("FOLIO_SESSION_SECRET", "").strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    global _CACHED_SESSION_SECRET
+    with _AUTH_CACHE_LOCK:
+        if _CACHED_SESSION_SECRET is not None:
+            return _CACHED_SESSION_SECRET
+    secret = get_setting("folio_session_secret", "").strip()
     if not secret:
         secret = secrets.token_hex(32)
         set_setting("folio_session_secret", secret)
-    return secret.encode("utf-8")
+    secret_bytes = secret.encode("utf-8")
+    with _AUTH_CACHE_LOCK:
+        _CACHED_SESSION_SECRET = secret_bytes
+    return secret_bytes
 
 
 def make_session_token(passcode: str) -> str:

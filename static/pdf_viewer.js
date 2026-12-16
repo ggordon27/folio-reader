@@ -13,7 +13,9 @@
   const pdfState = {
     bookId: "",
     doc: null,
+    loadingTask: null,
     pageCount: 0,
+    pageOffset: 0,
     scale: 1.25,
     fitWidth: true,
     currentPage: 1,
@@ -29,7 +31,15 @@
     baseViewportWidth: 612,
     baseViewportHeight: 792,
     pointerInPopover: false,
+    timers: { scroll: null, wheel: null, sel: null, resize: null },
   };
+
+  function formatPrintedPageLabel(pdfPageNum) {
+    const off = Number(pdfState.pageOffset) || 0;
+    if (!off) return `p. ${pdfPageNum}`;
+    const printed = pdfPageNum + off;
+    return printed > 0 ? `p. ${printed} (PDF ${pdfPageNum})` : `PDF ${pdfPageNum}`;
+  }
 
   function _els() {
     return {
@@ -147,7 +157,7 @@
       canvas.width = 0;
       canvas.height = 0;
     }
-    slot.innerHTML = `<div class="pdf-page-badge">p. ${pno}</div>`;
+    slot.innerHTML = `<div class="pdf-page-badge">${formatPrintedPageLabel(pno)}</div>`;
   }
 
   function _evictFarPages(anchorPage) {
@@ -165,8 +175,20 @@
 
   function destroy() {
     pdfState.renderGen += 1;
+    Object.keys(pdfState.timers).forEach((k) => {
+      if (pdfState.timers[k]) {
+        clearTimeout(pdfState.timers[k]);
+        pdfState.timers[k] = null;
+      }
+    });
     _teardownObserver();
     _cancelAllRenderTasks();
+    if (pdfState.loadingTask) {
+      try {
+        pdfState.loadingTask.destroy();
+      } catch (_) {}
+      pdfState.loadingTask = null;
+    }
     const { wrap } = _els();
     if (wrap) {
       wrap.querySelectorAll("canvas").forEach((c) => {
@@ -183,6 +205,7 @@
     pdfState.doc = null;
     pdfState.bookId = "";
     pdfState.pageCount = 0;
+    pdfState.pageOffset = 0;
     pdfState.currentPage = 1;
     pdfState.pendingHighlightPhrase = "";
     pdfState.pendingHighlightPage = 0;
@@ -300,7 +323,7 @@
 
       const badge = document.createElement("div");
       badge.className = "pdf-page-badge";
-      badge.textContent = `p. ${pageNum}`;
+      badge.textContent = formatPrintedPageLabel(pageNum);
       slot.appendChild(badge);
 
       pdfState.renderedPages.add(pageNum);
@@ -315,6 +338,9 @@
       }
 
       _evictFarPages(pdfState.currentPage);
+      try {
+        page.cleanup();
+      } catch (_) {}
     } catch (err) {
       if (err && err.name !== "RenderingCancelledException") {
         console.warn(`PDF page ${pageNum} render error:`, err);
@@ -724,7 +750,9 @@
 
   async function open(bookId, opts = {}, callbacks = {}) {
     destroy();
+    const openGen = pdfState.renderGen;
     pdfState.bookId = bookId;
+    pdfState.pageOffset = Number(opts.pageOffset) || 0;
     pdfState.callbacks = callbacks || {};
 
     if (typeof window.pdfjsLib === "undefined") {
@@ -733,11 +761,22 @@
 
     const url = `/pdf/${encodeURIComponent(bookId)}/book.pdf`;
     const loadingTask = window.pdfjsLib.getDocument({ url, withCredentials: true });
+    pdfState.loadingTask = loadingTask;
     const doc = await loadingTask.promise;
+    if (openGen !== pdfState.renderGen) {
+      try {
+        doc.destroy();
+      } catch (_) {}
+      return;
+    }
+    pdfState.loadingTask = null;
     pdfState.doc = doc;
     pdfState.pageCount = doc.numPages || 1;
 
     const bodyVp = await _measureMedianBodyViewport(doc);
+    if (openGen !== pdfState.renderGen || pdfState.doc !== doc) {
+      return;
+    }
     pdfState.baseViewportWidth = bodyVp.width || 612;
     pdfState.baseViewportHeight = bodyVp.height || 792;
     pdfState.scale = _computeFitScale(pdfState.baseViewportWidth);
@@ -754,15 +793,26 @@
     scrollToPage(startPage, { instant: true });
   }
 
+  function setPageOffset(offset) {
+    pdfState.pageOffset = Number(offset) || 0;
+    const { wrap } = _els();
+    if (wrap) {
+      wrap.querySelectorAll(".pdf-page-slot").forEach((slot) => {
+        const pno = parseInt(slot.dataset.pageNumber, 10) || 0;
+        const badge = slot.querySelector(".pdf-page-badge");
+        if (badge && pno > 0) badge.textContent = formatPrintedPageLabel(pno);
+      });
+    }
+  }
+
   function _bindControlsOnce() {
     const { scroll, pageInput, btnPrev, btnNext, btnZoomOut, btnZoomIn, btnFitWidth, wrap } = _els();
     if (!scroll || scroll.dataset.pdfBound) return;
     scroll.dataset.pdfBound = "1";
 
-    let scrollTimer = null;
     scroll.addEventListener("scroll", () => {
-      if (scrollTimer) clearTimeout(scrollTimer);
-      scrollTimer = setTimeout(() => {
+      if (pdfState.timers.scroll) clearTimeout(pdfState.timers.scroll);
+      pdfState.timers.scroll = setTimeout(() => {
         const pno = _detectCurrentPageFromScroll();
         if (pno !== pdfState.currentPage) {
           pdfState.currentPage = pno;
@@ -799,6 +849,7 @@
     document.addEventListener("keydown", (e) => {
       const { container } = _els();
       if (!pdfState.doc || !container || container.classList.contains("hidden")) return;
+      if (document.querySelector(".modal-backdrop:not(.hidden)")) return;
       const t = e.target;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {
         return;
@@ -816,7 +867,6 @@
     });
 
     // Trackpad pinch-zoom / Ctrl+wheel inside PDF viewer
-    let wheelZoomTimer = null;
     let pendingWheelScale = null;
     scroll.addEventListener(
       "wheel",
@@ -825,8 +875,8 @@
         e.preventDefault();
         const delta = e.deltaY < 0 ? 0.12 : -0.12;
         pendingWheelScale = Math.max(0.5, Math.min(3.5, (pendingWheelScale ?? pdfState.scale) + delta));
-        if (wheelZoomTimer) clearTimeout(wheelZoomTimer);
-        wheelZoomTimer = setTimeout(() => {
+        if (pdfState.timers.wheel) clearTimeout(pdfState.timers.wheel);
+        pdfState.timers.wheel = setTimeout(() => {
           const target = pendingWheelScale;
           pendingWheelScale = null;
           if (target !== null) setScale(target, false);
@@ -863,12 +913,11 @@
     });
 
     // Android tablet / touch selection handles -> Chrome fires selectionchange (NOT mouseup!)
-    let selChangeTimer = null;
     document.addEventListener("selectionchange", () => {
       const { container } = _els();
       if (!pdfState.doc || !container || container.classList.contains("hidden")) return;
-      if (selChangeTimer) clearTimeout(selChangeTimer);
-      selChangeTimer = setTimeout(() => {
+      if (pdfState.timers.sel) clearTimeout(pdfState.timers.sel);
+      pdfState.timers.sel = setTimeout(() => {
         wrap?.querySelectorAll(".textLayer .endOfContent.active").forEach((el) => el.classList.remove("active"));
         _evaluatePdfSelection(true);
       }, 200);
@@ -895,13 +944,12 @@
     });
 
     // Re-fit width smoothly when window resizes OR when left/right sidebars toggle
-    let resizeTimer = null;
     const handleContainerResize = () => {
       if (!pdfState.doc || !pdfState.fitWidth) return;
       const { container } = _els();
       if (!container || container.classList.contains("hidden")) return;
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
+      if (pdfState.timers.resize) clearTimeout(pdfState.timers.resize);
+      pdfState.timers.resize = setTimeout(() => {
         const nextScale = _computeFitScale();
         if (Math.abs(nextScale - pdfState.scale) > 0.08) {
           setScale(nextScale, true);
@@ -925,6 +973,8 @@
     scrollToPageAndHighlight,
     scrollBy,
     refreshHighlights,
+    setPageOffset,
+    getPageOffset: () => pdfState.pageOffset,
     getCurrentPage: () => pdfState.currentPage,
     getPageCount: () => pdfState.pageCount,
     getScrollPercent,

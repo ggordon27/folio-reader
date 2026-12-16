@@ -330,10 +330,9 @@ function renderMarkdown(md) {
   html = html.replace(/^### (.*)$/gm, "<h4>$1</h4>");
   html = html.replace(/^## (.*)$/gm, "<h3>$1</h3>");
   html = html.replace(/^# (.*)$/gm, "<h3>$1</h3>");
-  // Bullet lists
+  // Bullet lists (wrap contiguous <li> lines only, without swallowing headings/paragraphs)
   html = html.replace(/^\s*[-*] (.*)$/gm, "<li>$1</li>");
-  html = html.replace(/(<li>[\s\S]*?<\/li>)/g, "<ul>$1</ul>");
-  html = html.replace(/<\/ul>\s*<ul>/g, "");
+  html = html.replace(/(?:<li>[^\n]*<\/li>(?:\n|$))+/g, (m) => `<ul>${m.replace(/\n/g, "")}</ul>\n`);
   // Paragraphs
   const parts = html.split(/\n{2,}/);
   return parts
@@ -390,6 +389,17 @@ async function loadStatus() {
     state.geminiConfigured = data.gemini_configured;
     state.geminiModel = data.gemini_model || "gemini-4-hydrogen";
     updateStatusUI(data.gemini_key_masked);
+    if (el.driveOAuthDot) {
+      el.driveOAuthDot.classList.toggle("online", Boolean(data.drive_oauth_connected));
+    }
+    if (el.driveOAuthStatusText) {
+      el.driveOAuthStatusText.textContent = data.drive_oauth_connected
+        ? "Connected via Cloud OAuth"
+        : "Using local gdrive / Drive for Desktop";
+    }
+    if (el.inputGoogleClientId && data.google_client_id && !el.inputGoogleClientId.value) {
+      el.inputGoogleClientId.value = data.google_client_id;
+    }
   } catch (e) {
     console.error("Status check error:", e);
   }
@@ -426,12 +436,19 @@ async function saveSettings() {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  if (!res.ok || data.error) {
+    showToast(`Failed to save settings: ${data.error || res.statusText}`);
+    return;
+  }
   state.geminiConfigured = data.gemini_configured;
   state.geminiModel = data.gemini_model;
   el.inputGeminiKey.value = "";
   if (el.inputGoogleClientSecret) el.inputGoogleClientSecret.value = "";
   if (el.inputFolioPasscode) el.inputFolioPasscode.value = "";
   updateStatusUI(data.gemini_key_masked);
+  if (el.driveOAuthDot) {
+    el.driveOAuthDot.classList.toggle("online", Boolean(data.drive_oauth_connected));
+  }
   if (el.driveOAuthStatusText) {
     el.driveOAuthStatusText.textContent = data.drive_oauth_connected
       ? "Connected via Cloud OAuth"
@@ -791,13 +808,22 @@ function openTagPicker(bookId, anchorBtn) {
       const cur = book?.tags || [];
       const next = cur.includes(tag) ? cur.filter((x) => x !== tag) : [...cur, tag];
       await updateBookTags(bookId, next);
-      openTagPicker(bookId, anchorBtn);
+      const freshAnchor =
+        document.querySelector(`[data-tag-book="${CSS.escape(bookId)}"]`) ||
+        (anchorBtn.isConnected ? anchorBtn : null);
+      if (freshAnchor) {
+        openTagPicker(bookId, freshAnchor);
+      } else {
+        hideTagPicker();
+      }
     });
   });
 
   const rect = anchorBtn.getBoundingClientRect();
-  el.tagPickerPopover.style.left = `${Math.min(window.innerWidth - 255, Math.max(12, rect.left))}px`;
-  el.tagPickerPopover.style.top = `${Math.min(window.innerHeight - 200, rect.bottom + 6)}px`;
+  if (rect.width > 0 || rect.height > 0) {
+    el.tagPickerPopover.style.left = `${Math.min(window.innerWidth - 255, Math.max(12, rect.left))}px`;
+    el.tagPickerPopover.style.top = `${Math.min(window.innerHeight - 200, rect.bottom + 6)}px`;
+  }
   el.tagPickerPopover.classList.remove("hidden");
   if (el.tagPickerInput) {
     el.tagPickerInput.value = "";
@@ -1111,7 +1137,11 @@ async function openBook(bookId, opts = {}) {
 
       await window.FolioPdfViewer.open(
         bookId,
-        { startPage, highlightPhrase: opts.highlightPhrase || "" },
+        {
+          startPage,
+          highlightPhrase: opts.highlightPhrase || "",
+          pageOffset: Number(book.page_offset) || 0,
+        },
         {
           getAnnotations: () => state.annotations,
           onPageChange: (pno, total) => {
@@ -1119,8 +1149,11 @@ async function openBook(bookId, opts = {}) {
             const chChanged = chIdx !== state.currentChapterIndex;
             state.currentChapterIndex = chIdx;
             const curCh = chapters[chIdx];
-            el.headerChapterTitle.textContent = curCh ? `${curCh.title} · p. ${pno}` : `Page ${pno}`;
-            el.footerChapterProgress.textContent = `Page ${pno} of ${total}${curCh ? ` · ${curCh.title}` : ""}`;
+            const off = Number(state.activeBook?.page_offset) || 0;
+            const printed = off ? pno + off : pno;
+            const pgDisp = off && printed > 0 ? `p. ${printed} (PDF ${pno})` : `p. ${pno}`;
+            el.headerChapterTitle.textContent = curCh ? `${curCh.title} · ${pgDisp}` : `Page ${pno}`;
+            el.footerChapterProgress.textContent = `Page ${pno} of ${total}${off && printed > 0 ? ` (Printed p. ${printed})` : ""}${curCh ? ` · ${curCh.title}` : ""}`;
             el.btnPrevChapter.disabled = chIdx <= 0;
             el.btnNextChapter.disabled = chIdx >= chapters.length - 1;
             const bar = document.getElementById("chapterProgressBar");
@@ -1134,7 +1167,9 @@ async function openBook(bookId, opts = {}) {
             const chIdx = _mapPageToChapterIdx(pageNum);
             state.currentChapterIndex = chIdx;
             state.selectedText = text;
-            state.selectedPageNumber = pageNumber;
+            const off = Number(state.activeBook?.page_offset) || 0;
+            const printed = pageNum ? pageNum + off : 0;
+            state.selectedPageNumber = off && printed > 0 ? `p. ${printed}` : pageNumber;
             state.selectedPdfPage = pageNum || 0;
             state.selectedOccurrenceIndex = occurrenceIndex || 0;
             el.selectionPopover?.classList.remove("hidden");
@@ -1639,10 +1674,11 @@ async function addBookmark(customLabel = "") {
 async function deleteBookmark(bmId) {
   if (!state.activeBook) return;
   try {
-    await fetch(
+    const res = await fetch(
       `/api/books/${encodeURIComponent(state.activeBook.id)}/bookmarks/${encodeURIComponent(bmId)}`,
       { method: "DELETE" }
     );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     state.bookmarks = state.bookmarks.filter((b) => b.id !== bmId);
     renderBookmarksList();
   } catch (e) {
@@ -1682,6 +1718,25 @@ function handleReaderKeydown(e) {
     }
     if (el.settingsModal && !el.settingsModal.classList.contains("hidden")) {
       el.settingsModal.classList.add("hidden");
+      return;
+    }
+    if (el.uncompiledModal && !el.uncompiledModal.classList.contains("hidden")) {
+      el.uncompiledModal.classList.add("hidden");
+      return;
+    }
+    const metaModal = document.getElementById("bookMetaModal");
+    if (metaModal && !metaModal.classList.contains("hidden")) {
+      metaModal.classList.add("hidden");
+      return;
+    }
+    const wbModal = document.getElementById("workbenchModal");
+    if (wbModal && !wbModal.classList.contains("hidden")) {
+      wbModal.classList.add("hidden");
+      return;
+    }
+    if (el.annotationEditorCard && !el.annotationEditorCard.classList.contains("hidden")) {
+      el.annotationEditorCard.classList.add("hidden");
+      state.editingAnnotation = null;
       return;
     }
     if (document.body?.classList?.contains("focus-mode")) {
@@ -1952,14 +2007,17 @@ function sanitizeEndnoteHtml(rawHtml) {
   const doc = parser.parseFromString(`<div>${rawHtml || ""}</div>`, "text/html");
   const root = doc.body.firstElementChild;
   if (!root) return "";
-  root.querySelectorAll("script, style, iframe, object, embed, form, link, meta, base").forEach((n) => n.remove());
+  root.querySelectorAll("script, style, iframe, object, embed, form, link, meta, base, svg, math").forEach((n) => n.remove());
   root.querySelectorAll("*").forEach((node) => {
     for (const attr of Array.from(node.attributes)) {
       const name = attr.name.toLowerCase();
       const val = (attr.value || "").trim().toLowerCase();
-      if (name.startsWith("on") || name === "srcdoc") {
+      if (name.startsWith("on") || name === "srcdoc" || name === "style" || name === "srcset" || name === "formaction") {
         node.removeAttribute(attr.name);
-      } else if ((name === "href" || name === "src" || name === "xlink:href") && (val.startsWith("javascript:") || val.startsWith("data:text/html"))) {
+      } else if (
+        (name === "href" || name === "src" || name === "xlink:href" || name === "action") &&
+        (val.startsWith("javascript:") || val.startsWith("vbscript:") || val.startsWith("data:text/html") || val.startsWith("data:image/svg+xml"))
+      ) {
         node.removeAttribute(attr.name);
       }
     }
@@ -2095,24 +2153,52 @@ function computeIframeSelectionOccurrenceIndex(doc, range, normTarget) {
   }
 }
 
+function isFootnoteMarkerNode(textNode) {
+  const parent = textNode?.parentElement;
+  if (!parent) return false;
+  const marker = parent.closest('sup, a[role="doc-noteref"], a.noteref, .footnote-ref, .endnote-ref, [epub\\:type~="noteref"]');
+  if (!marker) return false;
+  const txt = (marker.textContent || "").trim();
+  return txt.length > 0 && txt.length <= 6 && /^[\[\(]?\d+[a-z]?[\]\)]?$|^[*†‡§¶]+$/.test(txt);
+}
+
+function extractCleanSelectionText(range) {
+  try {
+    const frag = range.cloneContents();
+    const wrap = document.createElement("div");
+    wrap.appendChild(frag);
+    wrap.querySelectorAll('sup, a[role="doc-noteref"], a.noteref, .footnote-ref, .endnote-ref, [epub\\:type~="noteref"]').forEach((elNode) => {
+      const txt = (elNode.textContent || "").trim();
+      if (txt.length > 0 && txt.length <= 6 && /^[\[\(]?\d+[a-z]?[\]\)]?$|^[*†‡§¶]+$/.test(txt)) {
+        elNode.remove();
+      }
+    });
+    return (wrap.textContent || "").replace(/\s+/g, " ").trim();
+  } catch (_) {
+    return (range.toString() || "").replace(/\s+/g, " ").trim();
+  }
+}
+
 function handleIframeSelection(win) {
   if (state.pointerInSelectionPopover) return;
   const sel = win.getSelection();
-  const text = sel ? sel.toString().trim() : "";
-  if (text && text.length >= 2 && sel.rangeCount > 0) {
+  if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
     const range = sel.getRangeAt(0);
-    state.selectedText = text;
-    state.selectedPdfPage = 0;
-    state.selectedPageNumber = detectPageNumberForRange(win.document, range);
-    state.selectedOccurrenceIndex = computeIframeSelectionOccurrenceIndex(
-      win.document,
-      range,
-      text.replace(/\s+/g, " ").trim()
-    );
-    el.selectionPopover.classList.remove("hidden");
-  } else {
-    hideSelectionPopover();
+    const text = extractCleanSelectionText(range);
+    if (text && text.length >= 2) {
+      state.selectedText = text;
+      state.selectedPdfPage = 0;
+      state.selectedPageNumber = detectPageNumberForRange(win.document, range);
+      state.selectedOccurrenceIndex = computeIframeSelectionOccurrenceIndex(
+        win.document,
+        range,
+        text
+      );
+      el.selectionPopover.classList.remove("hidden");
+      return;
+    }
   }
+  hideSelectionPopover();
 }
 
 function hideSelectionPopover() {
@@ -2142,7 +2228,7 @@ function buildDocumentTextIndex(doc) {
   const textNodes = [];
   let node;
   while ((node = walker.nextNode())) {
-    if (node.nodeValue && node.nodeValue.length > 0 && isTextNodeVisible(node)) {
+    if (node.nodeValue && node.nodeValue.length > 0 && isTextNodeVisible(node) && !isFootnoteMarkerNode(node)) {
       textNodes.push(node);
     }
   }
@@ -2427,6 +2513,10 @@ function openAnnotationEditor(selectedText, existingAnn = null) {
   if (el.editorPageInput) {
     el.editorPageInput.value = existingAnn ? existingAnn.page_number || "" : state.selectedPageNumber || "";
   }
+  const conceptInp = document.getElementById("editorConceptTagsInput");
+  if (conceptInp) {
+    conceptInp.value = existingAnn ? parseConceptTagsClient(existingAnn.tags).join(", ") : "";
+  }
 
   document.querySelectorAll("[data-ed-color]").forEach((b) => {
     b.classList.toggle("active", b.dataset.edColor === state.editorColor);
@@ -2464,6 +2554,23 @@ async function saveAnnotationToServer(payload) {
   }
 }
 
+function parseConceptTagsClient(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) return raw.map((t) => String(t).replace(/^#/, "").trim()).filter(Boolean);
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!s) return [];
+    if (s.startsWith("[")) {
+      try {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr)) return arr.map((t) => String(t).replace(/^#/, "").trim()).filter(Boolean);
+      } catch (_) {}
+    }
+    return s.split(/[,;\n]+/).map((t) => t.replace(/^#/, "").trim()).filter(Boolean);
+  }
+  return [];
+}
+
 function renderSingleAnnotationCard(ann) {
   const cKey = (ann.color || "yellow").toLowerCase();
   const catMeta = HIGHLIGHT_CATEGORIES[cKey] || {
@@ -2473,6 +2580,15 @@ function renderSingleAnnotationCard(ann) {
   };
   const chTitle = ann.chapter_title || `Section ${ann.chapter_index + 1}`;
   const pageTag = ann.page_number ? ` · <strong>${escapeHtml(ann.page_number)}</strong>` : "";
+  const conceptTags = parseConceptTagsClient(ann.tags);
+  const conceptHtml = conceptTags.length
+    ? `<div style="display:flex; flex-wrap:wrap; gap:4px; margin:6px 0 4px;">${conceptTags
+        .map(
+          (t) =>
+            `<button type="button" class="btn btn-xs btn-ghost" data-open-concept="${escapeHtml(t)}" style="padding:1px 7px; font-size:11px; border:1px solid var(--border-color); border-radius:999px;">#${escapeHtml(t)}</button>`
+        )
+        .join("")}</div>`
+    : "";
   return `
     <div class="annotation-card" data-ann-card-id="${escapeHtml(ann.id)}">
       <div class="ann-header">
@@ -2487,6 +2603,7 @@ function renderSingleAnnotationCard(ann) {
       <div class="ann-quote color-${escapeHtml(cKey)}">
         "${escapeHtml(ann.selected_text)}"
       </div>
+      ${conceptHtml}
       ${ann.note ? `<div class="ann-note">${escapeHtml(ann.note)}</div>` : ""}
       ${
         ann.gemini_response
@@ -2495,7 +2612,7 @@ function renderSingleAnnotationCard(ann) {
       }
       <div class="ann-actions">
         <button class="btn btn-xs btn-ghost" data-edit-ann="${escapeHtml(ann.id)}">Edit / Recode</button>
-        <button class="btn btn-xs btn-ghost" data-cite-ann="${escapeHtml(ann.id)}" title="Copy quote &amp; academic citation">Cite</button>
+        <button class="btn btn-xs btn-ghost" data-cite-ann="${escapeHtml(ann.id)}" title="Copy quote &amp; Chicago 18th citation">Cite</button>
         <button class="btn btn-xs btn-ghost" data-ask-ann="${escapeHtml(ann.id)}">Ask Gemini</button>
         <button class="btn btn-xs btn-ghost" data-del-ann="${escapeHtml(ann.id)}">Delete</button>
       </div>
@@ -2612,10 +2729,11 @@ async function generateReadingReport(mode = "structured") {
     </div>
   `;
   try {
+    const template = document.getElementById("selectReportTemplate")?.value || "synthesis";
     const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/report`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode, model: state.geminiModel }),
+      body: JSON.stringify({ mode, model: state.geminiModel, template }),
     });
     const data = await res.json();
     if (data.code === "MISSING_API_KEY") {
@@ -3014,6 +3132,12 @@ function initEventListeners() {
       return;
     }
 
+    const conceptBtn = e.target.closest("[data-open-concept]");
+    if (conceptBtn) {
+      openWorkbenchModal("concepts", conceptBtn.dataset.openConcept);
+      return;
+    }
+
     const editBtn = e.target.closest("[data-edit-ann]");
     if (editBtn) {
       const ann = state.annotations.find((a) => a.id === editBtn.dataset.editAnn);
@@ -3025,13 +3149,12 @@ function initEventListeners() {
     if (citeBtn) {
       const ann = state.annotations.find((a) => a.id === citeBtn.dataset.citeAnn);
       if (!ann || !state.activeBook) return;
-      const author = (state.activeBook.author || "").trim();
-      const title = (state.activeBook.title || state.activeBook.name || "").trim();
       const loc = ann.page_number || ann.chapter_title || `Section ${(ann.chapter_index || 0) + 1}`;
-      const citation = `"${(ann.selected_text || "").trim()}" (${author ? `${author}, ` : ""}${title}, ${loc})`;
+      const chicagoNote = formatChicagoCitationClient(state.activeBook, loc);
+      const citation = `"${(ann.selected_text || "").trim()}"\n— ${chicagoNote}`;
       try {
         await navigator.clipboard.writeText(citation);
-        showToast("Copied quote & citation to clipboard!");
+        showToast("Copied quote & Chicago 18th citation!");
       } catch (_) {
         showToast("Could not copy citation.");
       }
@@ -3052,14 +3175,23 @@ function initEventListeners() {
     const delBtn = e.target.closest("[data-del-ann]");
     if (delBtn && state.activeBook) {
       const annId = delBtn.dataset.delAnn;
-      await fetch(
-        `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
-        { method: "DELETE" }
-      );
-      state.annotations = state.annotations.filter((a) => a.id !== annId);
-      renderAnnotationsList();
-      applySavedHighlightsToIframe();
-      showToast("Annotation deleted.");
+      try {
+        const res = await fetch(
+          `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
+          { method: "DELETE" }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        state.annotations = state.annotations.filter((a) => a.id !== annId);
+        renderAnnotationsList();
+        if (isActiveBookPdf()) {
+          window.FolioPdfViewer?.refreshHighlights();
+        } else {
+          applySavedHighlightsToIframe();
+        }
+        showToast("Annotation deleted.");
+      } catch (err) {
+        showToast(`Failed to delete annotation: ${err.message}`);
+      }
     }
   });
 
@@ -3222,10 +3354,13 @@ function initEventListeners() {
       note: el.editorNoteInput.value.trim(),
       gemini_response: existing ? existing.gemini_response : "",
       color: state.editorColor,
+      tags: parseConceptTagsClient(document.getElementById("editorConceptTagsInput")?.value || ""),
     };
-    await saveAnnotationToServer(payload);
-    el.annotationEditorCard.classList.add("hidden");
-    state.editingAnnotation = null;
+    const saved = await saveAnnotationToServer(payload);
+    if (saved) {
+      el.annotationEditorCard.classList.add("hidden");
+      state.editingAnnotation = null;
+    }
   });
 
   // Sync & Export
@@ -3240,9 +3375,26 @@ function initEventListeners() {
       window.open(`/api/books/${encodeURIComponent(state.activeBook.id)}/export.bib`, "_blank");
     });
   }
+  const btnExportCsl = document.getElementById("btnExportCsl");
+  if (btnExportCsl) {
+    btnExportCsl.addEventListener("click", () => {
+      if (!state.activeBook) return;
+      el.exportMenuPopover?.classList.add("hidden");
+      window.open(`/api/books/${encodeURIComponent(state.activeBook.id)}/export.csl.json`, "_blank");
+    });
+  }
   if (el.btnExportGdoc) {
     el.btnExportGdoc.addEventListener("click", exportNotesToGoogleDoc);
   }
+  initBookMetadataModal();
+  initWorkbenchModal();
+  document.querySelectorAll("[data-lens-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prompt = btn.dataset.lensPrompt || "";
+      if (!prompt || !state.activeBook) return;
+      askGemini({ question: prompt, action: "ask" });
+    });
+  });
 
   // Bookmarks & Collections & Global Search
   if (el.btnAddBookmark) {
@@ -3334,11 +3486,16 @@ function initEventListeners() {
   }
   el.btnClearChat.addEventListener("click", async () => {
     if (!state.activeBook) return;
-    await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/chats`, { method: "DELETE" });
-    state.chats = [];
-    state.lastInteractionId = "";
-    renderChatMessages();
-    showToast("Chat history cleared.");
+    try {
+      const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/chats`, { method: "DELETE" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      state.chats = [];
+      state.lastInteractionId = "";
+      renderChatMessages();
+      showToast("Chat history cleared.");
+    } catch (err) {
+      showToast(`Failed to clear chat: ${err.message}`);
+    }
   });
 
   el.btnSendChat.addEventListener("click", () => {
@@ -3517,20 +3674,44 @@ async function generateArgumentMap(force = false) {
   }
 }
 
-function openCompareModal() {
-  if (!el.compareModal || !el.compareBookA || !el.compareBookB) return;
-  const optionsHtml = state.books
-    .slice(0, 300)
+let _lastCompareResult = null;
+
+function _populateCompareSelects(filterText = "") {
+  if (!el.compareBookA || !el.compareBookB) return;
+  const q = filterText.trim().toLowerCase();
+  const prevA = el.compareBookA.value;
+  const prevB = el.compareBookB.value;
+  const filtered = q
+    ? state.books.filter(
+        (b) =>
+          (b.title || b.name || "").toLowerCase().includes(q) ||
+          (b.author || "").toLowerCase().includes(q)
+      )
+    : state.books;
+  const optionsHtml = filtered
     .map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.title || b.name)}${b.author ? ` — ${escapeHtml(b.author)}` : ""}</option>`)
     .join("");
   el.compareBookA.innerHTML = optionsHtml;
   el.compareBookB.innerHTML = optionsHtml;
-  if (state.activeBook) {
-    el.compareBookA.value = state.activeBook.id;
+  if (prevA && filtered.some((b) => b.id === prevA)) el.compareBookA.value = prevA;
+  else if (state.activeBook && filtered.some((b) => b.id === state.activeBook.id)) el.compareBookA.value = state.activeBook.id;
+  if (prevB && filtered.some((b) => b.id === prevB)) el.compareBookB.value = prevB;
+  else if (filtered.length > 1 && el.compareBookB.value === el.compareBookA.value) el.compareBookB.selectedIndex = 1;
+}
+
+async function openCompareModal() {
+  if (!el.compareModal || !el.compareBookA || !el.compareBookB) return;
+  const searchInp = document.getElementById("compareBookSearch");
+  if (searchInp) {
+    searchInp.value = "";
+    if (!searchInp.dataset.bound) {
+      searchInp.dataset.bound = "1";
+      searchInp.addEventListener("input", () => _populateCompareSelects(searchInp.value));
+    }
   }
-  if (state.books.length > 1 && el.compareBookB.value === el.compareBookA.value) {
-    el.compareBookB.selectedIndex = 1;
-  }
+  _populateCompareSelects("");
+  _lastCompareResult = null;
+  document.getElementById("compareSaveProjectRow")?.classList.add("hidden");
   el.compareResultBox?.classList.add("hidden");
   el.compareModal.classList.remove("hidden");
 }
@@ -3545,6 +3726,7 @@ async function runBookComparison() {
   }
   el.compareResultBox.classList.remove("hidden");
   el.compareResultBox.innerHTML = "✨ Comparing books with Gemini...";
+  document.getElementById("compareSaveProjectRow")?.classList.add("hidden");
   try {
     const res = await fetch("/api/gemini/compare", {
       method: "POST",
@@ -3553,7 +3735,27 @@ async function runBookComparison() {
     });
     const data = await res.json();
     if (data.error) throw new Error(data.error);
+    _lastCompareResult = {
+      book_ids: [idA, idB],
+      topic,
+      content: data.comparison || "",
+      model: data.model || "",
+    };
     el.compareResultBox.innerHTML = renderMarkdown(data.comparison || "No response.");
+    // Load projects into Save-to-Project selector
+    try {
+      const pRes = await fetch("/api/projects");
+      const pData = await pRes.json();
+      const projs = pData.projects || [];
+      const sel = document.getElementById("compareTargetProject");
+      const row = document.getElementById("compareSaveProjectRow");
+      if (sel && row) {
+        sel.innerHTML = projs.length
+          ? projs.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("")
+          : `<option value="">(Create a project in Workbench first)</option>`;
+        row.classList.remove("hidden");
+      }
+    } catch (_) {}
   } catch (e) {
     el.compareResultBox.innerHTML = `Comparison failed: ${escapeHtml(e.message)}`;
   }
@@ -3730,14 +3932,10 @@ function initNewUiControls() {
     });
   });
   el.btnMiniEditNote?.addEventListener("click", () => {
-    const annId = state.activeMiniAnnId;
+    const ann = state.annotations.find((a) => a.id === state.activeMiniAnnId);
     hideHighlightMiniToolbar();
-    switchRightTab("annotations");
-    const card = el.annotationsList.querySelector(`[data-ann-card-id="${annId}"]`);
-    if (card) {
-      card.scrollIntoView({ behavior: "smooth", block: "center" });
-      card.querySelector("[data-edit-ann]")?.click();
-    }
+    if (!ann) return;
+    openAnnotationEditor(ann.selected_text, ann);
   });
   el.btnMiniAskGemini?.addEventListener("click", () => {
     const ann = state.annotations.find((a) => a.id === state.activeMiniAnnId);
@@ -3751,14 +3949,23 @@ function initNewUiControls() {
     const annId = state.activeMiniAnnId;
     hideHighlightMiniToolbar();
     if (!annId || !state.activeBook) return;
-    await fetch(
-      `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
-      { method: "DELETE" }
-    );
-    state.annotations = state.annotations.filter((a) => a.id !== annId);
-    applySavedHighlightsToIframe();
-    renderAnnotationsList();
-    showToast("Highlight deleted.");
+    try {
+      const res = await fetch(
+        `/api/books/${encodeURIComponent(state.activeBook.id)}/annotations/${encodeURIComponent(annId)}`,
+        { method: "DELETE" }
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      state.annotations = state.annotations.filter((a) => a.id !== annId);
+      if (isActiveBookPdf()) {
+        window.FolioPdfViewer?.refreshHighlights();
+      } else {
+        applySavedHighlightsToIframe();
+      }
+      renderAnnotationsList();
+      showToast("Highlight deleted.");
+    } catch (err) {
+      showToast(`Failed to delete highlight: ${err.message}`);
+    }
   });
   // Drive OAuth Connect
   el.btnConnectDriveOAuth?.addEventListener("click", async () => {
@@ -4142,6 +4349,654 @@ function initPdfAndShelfControls() {
 }
 
 // --- Boot ---
+function resolveBookPubYearClient(book) {
+  const yr = String(book?.pub_year || "").trim();
+  const m = yr.match(/\b(1[5-9]\d{2}|20\d{2})\b/);
+  if (m) return m[1];
+  const fm = String(book?.name || "").match(/(?:^|[\s_\-(\[])((?:1[5-9]|20)\d{2})(?:[\s_\-)\].]|$)/);
+  return fm ? fm[1] : "";
+}
+
+function formatChicagoCitationClient(book, page = "") {
+  const title = (book?.title || book?.name || "Untitled").trim();
+  const author = (book?.author || "Unknown Author").trim();
+  const year = resolveBookPubYearClient(book) || "n.d.";
+  const entryType = (book?.entry_type || (book?.pdf_category === "article" ? "article" : "book")).toLowerCase();
+  const publisher = (book?.publisher || "").trim();
+  const place = (book?.place || "").trim();
+  const container = (book?.container_title || "").trim();
+  const vol = (book?.volume || "").trim();
+  const issue = (book?.issue || "").trim();
+  const pages = (book?.pages || "").trim();
+  const doi = (book?.doi || "").trim();
+  const cleanPg = String(page || "").trim().replace(/^pp?\.?\s*/i, "");
+
+  if (entryType === "article") {
+    let cite = `${author}, "${title},"`;
+    if (container) cite += ` *${container}*`;
+    if (vol) {
+      cite += ` ${vol}`;
+      if (issue) cite += `, no. ${issue}`;
+    }
+    cite += ` (${year})`;
+    if (cleanPg) cite += `: ${cleanPg}`;
+    else if (pages) cite += `: ${pages}`;
+    if (doi) cite += `, https://doi.org/${doi}`;
+    return cite.replace(/\.+$/, "") + ".";
+  }
+
+  const pubClause = [place, publisher].filter(Boolean).join(": ");
+  const paren = pubClause ? `${pubClause}, ${year}` : year;
+  let cite =
+    entryType === "incollection" && container
+      ? `${author}, "${title}," in *${container}* (${paren})`
+      : `${author}, *${title}* (${paren})`;
+  if (cleanPg) cite += `, ${cleanPg}`;
+  else if (pages) cite += `, ${pages}`;
+  return cite.replace(/\.+$/, "") + ".";
+}
+
+function initBookMetadataModal() {
+  const modal = document.getElementById("bookMetaModal");
+  const btnOpen = document.getElementById("btnOpenBookMeta");
+  const btnClose = document.getElementById("btnCloseBookMeta");
+  const btnCancel = document.getElementById("btnCancelBookMeta");
+  const btnSave = document.getElementById("btnSaveBookMeta");
+  const btnLookup = document.getElementById("btnLookupDoi");
+  const btnPdfOffset = document.getElementById("btnPdfPageOffset");
+  const preview = document.getElementById("metaChicagoPreview");
+
+  const fields = {
+    doi: document.getElementById("metaInputDoi"),
+    title: document.getElementById("metaInputTitle"),
+    author: document.getElementById("metaInputAuthor"),
+    pub_year: document.getElementById("metaInputYear"),
+    entry_type: document.getElementById("metaSelectType"),
+    publisher: document.getElementById("metaInputPublisher"),
+    place: document.getElementById("metaInputPlace"),
+    container_title: document.getElementById("metaInputContainer"),
+    volume: document.getElementById("metaInputVolume"),
+    issue: document.getElementById("metaInputIssue"),
+    pages: document.getElementById("metaInputPages"),
+    isbn: document.getElementById("metaInputIsbn"),
+    edition: document.getElementById("metaInputEdition"),
+    page_offset: document.getElementById("metaInputPageOffset"),
+  };
+
+  const readForm = () => ({
+    doi: fields.doi?.value.trim() || "",
+    title: fields.title?.value.trim() || "",
+    author: fields.author?.value.trim() || "",
+    pub_year: fields.pub_year?.value.trim() || "",
+    entry_type: fields.entry_type?.value || "book",
+    publisher: fields.publisher?.value.trim() || "",
+    place: fields.place?.value.trim() || "",
+    container_title: fields.container_title?.value.trim() || "",
+    volume: fields.volume?.value.trim() || "",
+    issue: fields.issue?.value.trim() || "",
+    pages: fields.pages?.value.trim() || "",
+    isbn: fields.isbn?.value.trim() || "",
+    edition: fields.edition?.value.trim() || "",
+    page_offset: parseInt(fields.page_offset?.value || "0", 10) || 0,
+  });
+
+  const updatePreview = () => {
+    if (!preview) return;
+    const draft = { ...(state.activeBook || {}), ...readForm() };
+    preview.textContent = `Chicago 18th preview: ${formatChicagoCitationClient(draft, "42")}`;
+  };
+
+  Object.values(fields).forEach((inp) => {
+    inp?.addEventListener("input", updatePreview);
+    inp?.addEventListener("change", updatePreview);
+  });
+
+  const openModal = () => {
+    if (!state.activeBook || !modal) return;
+    el.exportMenuPopover?.classList.add("hidden");
+    const b = state.activeBook;
+    if (fields.doi) fields.doi.value = b.doi || "";
+    if (fields.title) fields.title.value = b.title || b.name || "";
+    if (fields.author) fields.author.value = b.author || "";
+    if (fields.pub_year) fields.pub_year.value = resolveBookPubYearClient(b);
+    if (fields.entry_type) {
+      fields.entry_type.value = b.entry_type || (b.pdf_category === "article" ? "article" : "book");
+    }
+    if (fields.publisher) fields.publisher.value = b.publisher || "";
+    if (fields.place) fields.place.value = b.place || "";
+    if (fields.container_title) fields.container_title.value = b.container_title || "";
+    if (fields.volume) fields.volume.value = b.volume || "";
+    if (fields.issue) fields.issue.value = b.issue || "";
+    if (fields.pages) fields.pages.value = b.pages || "";
+    if (fields.isbn) fields.isbn.value = b.isbn || "";
+    if (fields.edition) fields.edition.value = b.edition || "";
+    if (fields.page_offset) fields.page_offset.value = String(Number(b.page_offset) || 0);
+    updatePreview();
+    modal.classList.remove("hidden");
+    fields.title?.focus();
+  };
+
+  const closeModal = () => modal?.classList.add("hidden");
+  btnOpen?.addEventListener("click", openModal);
+  btnClose?.addEventListener("click", closeModal);
+  btnCancel?.addEventListener("click", closeModal);
+  modal?.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+
+  btnLookup?.addEventListener("click", async () => {
+    if (!state.activeBook) return;
+    const doiVal = fields.doi?.value.trim() || "";
+    if (!doiVal) {
+      showToast("Enter a DOI first.");
+      return;
+    }
+    btnLookup.disabled = true;
+    btnLookup.textContent = "Looking up...";
+    try {
+      const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/lookup-doi`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doi: doiVal }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      const m = data.metadata || {};
+      if (m.title && fields.title) fields.title.value = m.title;
+      if (m.author && fields.author) fields.author.value = m.author;
+      if (m.pub_year && fields.pub_year) fields.pub_year.value = m.pub_year;
+      if (m.entry_type && fields.entry_type) fields.entry_type.value = m.entry_type;
+      if (m.publisher && fields.publisher) fields.publisher.value = m.publisher;
+      if (m.place && fields.place) fields.place.value = m.place;
+      if (m.container_title && fields.container_title) fields.container_title.value = m.container_title;
+      if (m.volume && fields.volume) fields.volume.value = m.volume;
+      if (m.issue && fields.issue) fields.issue.value = m.issue;
+      if (m.pages && fields.pages) fields.pages.value = m.pages;
+      if (m.isbn && fields.isbn) fields.isbn.value = m.isbn;
+      if (m.doi && fields.doi) fields.doi.value = m.doi;
+      updatePreview();
+      showToast("CrossRef metadata loaded! Click Save to keep changes.");
+    } catch (err) {
+      showToast(`DOI lookup failed: ${err.message}`);
+    } finally {
+      btnLookup.disabled = false;
+      btnLookup.textContent = "🔍 Lookup DOI";
+    }
+  });
+
+  const persistMetadata = async (payload) => {
+    if (!state.activeBook) return false;
+    const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/metadata`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    Object.assign(state.activeBook, data.book || payload);
+    const libBook = state.books.find((b) => b.id === state.activeBook.id);
+    if (libBook) Object.assign(libBook, data.book || payload);
+    if (el.headerBookTitle && state.activeBook.title) {
+      el.headerBookTitle.textContent = state.activeBook.title;
+    }
+    if (isActiveBookPdf() && payload.page_offset !== undefined) {
+      window.FolioPdfViewer?.setPageOffset(Number(state.activeBook.page_offset) || 0);
+    }
+    return true;
+  };
+
+  btnSave?.addEventListener("click", async () => {
+    try {
+      await persistMetadata(readForm());
+      closeModal();
+      showToast("Bibliographic metadata saved!");
+    } catch (err) {
+      showToast(`Failed to save metadata: ${err.message}`);
+    }
+  });
+
+  btnPdfOffset?.addEventListener("click", async () => {
+    if (!state.activeBook || !isActiveBookPdf()) return;
+    const curPdf = window.FolioPdfViewer?.getCurrentPage() || 1;
+    const curOff = Number(state.activeBook.page_offset) || 0;
+    const suggested = curPdf + curOff > 0 ? curPdf + curOff : curPdf;
+    const raw = window.prompt(
+      `PDF is on page ${curPdf}.\nEnter the printed page number shown on this page (leave blank or enter ${curPdf} to reset offset to 0):`,
+      String(suggested)
+    );
+    if (raw === null) return;
+    const trimmed = raw.trim();
+    const targetPrinted = trimmed === "" ? curPdf : parseInt(trimmed, 10);
+    if (isNaN(targetPrinted)) {
+      showToast("Please enter a valid page number.");
+      return;
+    }
+    const newOffset = targetPrinted - curPdf;
+    try {
+      await persistMetadata({ page_offset: newOffset });
+      showToast(
+        newOffset === 0
+          ? "Printed-page offset reset to 0."
+          : `Calibrated: PDF p. ${curPdf} = Printed p. ${targetPrinted} (offset ${newOffset > 0 ? "+" : ""}${newOffset})`
+      );
+    } catch (err) {
+      showToast(`Failed to save page offset: ${err.message}`);
+    }
+  });
+}
+
+const _wbState = {
+  activeTab: "concepts",
+  concepts: [],
+  selectedConcept: "",
+  projects: [],
+  selectedProjectId: "",
+};
+
+function openWorkbenchModal(tab = "concepts", initialConcept = "") {
+  const modal = document.getElementById("workbenchModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  _switchWorkbenchTab(tab);
+  if (tab === "concepts") {
+    _loadWorkbenchConcepts(initialConcept);
+  } else {
+    _loadWorkbenchProjects();
+  }
+}
+
+function _switchWorkbenchTab(tab) {
+  _wbState.activeTab = tab;
+  document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.wbTab === tab);
+  });
+  document.getElementById("wbPanelConcepts")?.classList.toggle("hidden", tab !== "concepts");
+  document.getElementById("wbPanelProjects")?.classList.toggle("hidden", tab !== "projects");
+}
+
+async function _loadWorkbenchConcepts(preselect = "") {
+  const chipsEl = document.getElementById("wbConceptChips");
+  const entriesEl = document.getElementById("wbConceptEntries");
+  if (!chipsEl || !entriesEl) return;
+  chipsEl.innerHTML = `<span class="muted-hint">Loading #concepts...</span>`;
+  try {
+    const res = await fetch("/api/concepts");
+    const data = await res.json();
+    _wbState.concepts = data.concepts || [];
+    _renderWorkbenchConceptChips();
+    const target = preselect || _wbState.selectedConcept || (_wbState.concepts[0]?.tag || "");
+    if (target) {
+      await _loadConceptEntries(target);
+    } else {
+      document.getElementById("btnExportConceptMd")?.classList.add("hidden");
+      entriesEl.innerHTML = `<p class="muted-hint">No #concept tags yet. Open any highlight's <strong>Edit / Recode</strong> card and add comma-separated tags (e.g. <code>productivism, mediation, crisis</code>) to build your cross-library Concept Ledger.</p>`;
+    }
+  } catch (err) {
+    chipsEl.innerHTML = `<span class="muted-hint">Failed to load concepts: ${escapeHtml(err.message)}</span>`;
+  }
+}
+
+function _renderWorkbenchConceptChips() {
+  const chipsEl = document.getElementById("wbConceptChips");
+  const filterQ = (document.getElementById("wbConceptFilter")?.value || "").trim().toLowerCase();
+  if (!chipsEl) return;
+  const list = filterQ
+    ? _wbState.concepts.filter((c) => c.tag.includes(filterQ))
+    : _wbState.concepts;
+  if (!list.length) {
+    chipsEl.innerHTML = `<span class="muted-hint">No matching concepts.</span>`;
+    return;
+  }
+  chipsEl.innerHTML = list
+    .map(
+      (c) => `
+      <button type="button" class="cat-pill ${_wbState.selectedConcept === c.tag ? "active" : ""}" data-wb-concept="${escapeHtml(c.tag)}">
+        #${escapeHtml(c.tag)} (${c.count} · ${c.book_count} bk)
+      </button>`
+    )
+    .join("");
+}
+
+async function _loadConceptEntries(tag) {
+  const entriesEl = document.getElementById("wbConceptEntries");
+  const exportBtn = document.getElementById("btnExportConceptMd");
+  const color = document.getElementById("wbConceptColor")?.value || "";
+  if (!entriesEl || !tag) return;
+  _wbState.selectedConcept = tag;
+  _renderWorkbenchConceptChips();
+  exportBtn?.classList.remove("hidden");
+  entriesEl.innerHTML = `<p class="muted-hint">Loading highlights for #${escapeHtml(tag)}...</p>`;
+  try {
+    const qs = color ? `?color=${encodeURIComponent(color)}` : "";
+    const res = await fetch(`/api/concepts/${encodeURIComponent(tag)}${qs}`);
+    const data = await res.json();
+    const entries = data.entries || [];
+    if (!entries.length) {
+      entriesEl.innerHTML = `<p class="muted-hint">No highlights found for <strong>#${escapeHtml(tag)}</strong> with the current filter.</p>`;
+      return;
+    }
+    entriesEl.innerHTML = entries
+      .map((e) => {
+        const cKey = (e.color || "yellow").toLowerCase();
+        const catMeta = HIGHLIGHT_CATEGORIES[cKey] || { short: cKey.toUpperCase() };
+        const bookLabel = e.book_title || e.book_name || "Untitled";
+        const loc = e.page_number || e.chapter_title || "";
+        return `
+          <div class="annotation-card">
+            <div class="ann-header">
+              <span class="ann-chapter-tag" data-wb-jump-book="${escapeHtml(e.book_id)}" data-wb-jump-ch="${e.chapter_index || 0}" data-wb-jump-page="${e.pdf_page || 0}" data-wb-jump-text="${escapeHtml((e.selected_text || "").slice(0, 60))}">
+                <strong>${escapeHtml(bookLabel)}</strong>${e.book_author ? ` — ${escapeHtml(e.book_author)}` : ""}${loc ? ` · ${escapeHtml(loc)}` : ""}
+              </span>
+              <span class="ann-cat-badge"><span class="swatch-dot swatch-${escapeHtml(cKey)}"></span>${escapeHtml(catMeta.short)}</span>
+            </div>
+            <div class="ann-quote color-${escapeHtml(cKey)}">"${escapeHtml(e.selected_text || "")}"</div>
+            ${e.note ? `<div class="ann-note">${escapeHtml(e.note)}</div>` : ""}
+            <div class="ann-actions">
+              <button type="button" class="btn btn-xs btn-ghost" data-wb-copy-cite="${escapeHtml(`"${(e.selected_text || "").trim()}"\n— ${e.chicago_citation || ""}`)}">Copy Chicago Quote</button>
+              <button type="button" class="btn btn-xs btn-ghost" data-wb-jump-book="${escapeHtml(e.book_id)}" data-wb-jump-ch="${e.chapter_index || 0}" data-wb-jump-page="${e.pdf_page || 0}" data-wb-jump-text="${escapeHtml((e.selected_text || "").slice(0, 60))}">Open in Reader →</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch (err) {
+    entriesEl.innerHTML = `<p class="muted-hint">Error loading concept: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function _loadWorkbenchProjects() {
+  const listEl = document.getElementById("wbProjectsList");
+  if (!listEl) return;
+  try {
+    const res = await fetch("/api/projects");
+    const data = await res.json();
+    _wbState.projects = data.projects || [];
+    if (!_wbState.projects.length) {
+      listEl.innerHTML = `<p class="muted-hint">No projects yet. Create one above!</p>`;
+      return;
+    }
+    listEl.innerHTML = _wbState.projects
+      .map(
+        (p) => `
+        <button type="button" class="toc-item ${_wbState.selectedProjectId === p.id ? "active" : ""}" data-wb-proj="${escapeHtml(p.id)}" style="width:100%; text-align:left; margin-bottom:4px;">
+          <div style="font-weight:600;">${escapeHtml(p.name)}</div>
+          <div style="font-size:11px; opacity:0.7;">${p.book_count || 0} sources · ${p.memo_count || 0} memos</div>
+        </button>`
+      )
+      .join("");
+    const targetId = _wbState.selectedProjectId || _wbState.projects[0].id;
+    if (targetId) await _loadProjectDetail(targetId);
+  } catch (err) {
+    listEl.innerHTML = `<p class="muted-hint">Failed to load projects: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+async function _loadProjectDetail(projectId) {
+  const detailEl = document.getElementById("wbProjectDetail");
+  if (!detailEl || !projectId) return;
+  _wbState.selectedProjectId = projectId;
+  document.querySelectorAll("[data-wb-proj]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.wbProj === projectId);
+  });
+  detailEl.innerHTML = `<p class="muted-hint">Loading project...</p>`;
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    const p = data.project;
+    const books = data.books || [];
+    const memos = data.memos || [];
+    const existingIds = new Set(books.map((b) => b.id));
+    const addOptions = state.books
+      .filter((b) => !existingIds.has(b.id))
+      .map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.title || b.name)}${b.author ? ` — ${escapeHtml(b.author)}` : ""}</option>`)
+      .join("");
+
+    detailEl.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+        <h3 style="margin:0;">${escapeHtml(p.name)}</h3>
+        <div style="display:flex; gap:6px;">
+          <button type="button" class="btn btn-primary btn-xs" data-wb-export-zip="${escapeHtml(p.id)}">📦 Export ZIP Dossier</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-wb-del-proj="${escapeHtml(p.id)}">Delete</button>
+        </div>
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <strong style="font-size:12px;">Sources (${books.length})</strong>
+        <div style="display:flex; gap:6px; margin:6px 0 8px;">
+          <select id="wbAddBookSelect" class="select-compact" style="flex:1;">
+            <option value="">+ Add book or article from library...</option>
+            ${addOptions}
+          </select>
+          <button type="button" id="btnWbAddBook" class="btn btn-secondary btn-xs">Add</button>
+        </div>
+        ${
+          books.length
+            ? books
+                .map(
+                  (b) => `
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 8px; border:1px solid var(--border-color); border-radius:6px; margin-bottom:4px; font-size:12px;">
+                <div style="cursor:pointer;" data-wb-open-book="${escapeHtml(b.id)}">
+                  <strong>${escapeHtml(b.title || b.name)}</strong>${b.author ? ` — ${escapeHtml(b.author)}` : ""}${b.pub_year ? ` (${escapeHtml(b.pub_year)})` : ""}
+                  <span style="opacity:0.7;"> · ${b.annotation_count || 0} highlights</span>
+                </div>
+                <button type="button" class="btn btn-xs btn-ghost" data-wb-rm-book="${escapeHtml(b.id)}">×</button>
+              </div>`
+                )
+                .join("")
+            : `<p class="muted-hint" style="font-size:12px;">No sources added yet.</p>`
+        }
+      </div>
+
+      <div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+          <strong style="font-size:12px;">Saved Comparisons &amp; Memos (${memos.length})</strong>
+          <button type="button" id="btnWbNewMemo" class="btn btn-ghost btn-xs">+ Write Memo</button>
+        </div>
+        ${
+          memos.length
+            ? memos
+                .map(
+                  (m) => `
+              <div class="annotation-card" style="margin-bottom:8px;">
+                <div class="ann-header">
+                  <strong>${escapeHtml(m.title)}</strong>
+                  <button type="button" class="btn btn-xs btn-ghost" data-wb-del-memo="${escapeHtml(m.id)}">Delete</button>
+                </div>
+                <div class="report-rendered" style="font-size:12px; max-height:180px; overflow-y:auto;">${renderMarkdown(m.content || "")}</div>
+              </div>`
+                )
+                .join("")
+            : `<p class="muted-hint" style="font-size:12px;">No saved memos yet. Run a <strong>⚖️ Compare</strong> and click <strong>Save to Project</strong>, or click <strong>+ Write Memo</strong>.</p>`
+        }
+      </div>
+    `;
+
+    detailEl.querySelector("#btnWbAddBook")?.addEventListener("click", async () => {
+      const bid = detailEl.querySelector("#wbAddBookSelect")?.value;
+      if (!bid) return;
+      const r = await fetch(`/api/projects/${encodeURIComponent(projectId)}/books`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ book_id: bid }),
+      });
+      if (r.ok) {
+        showToast("Source added to project.");
+        await _loadWorkbenchProjects();
+      }
+    });
+
+    detailEl.querySelector("#btnWbNewMemo")?.addEventListener("click", async () => {
+      const title = window.prompt("Memo title (e.g. Theory Note: Energy & Value):");
+      if (!title || !title.trim()) return;
+      const content = window.prompt("Memo notes (Markdown supported):");
+      if (!content || !content.trim()) return;
+      const r = await fetch(`/api/projects/${encodeURIComponent(projectId)}/memos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: title.trim(), content: content.trim(), memo_type: "theory_note" }),
+      });
+      if (r.ok) {
+        showToast("Memo saved to project.");
+        await _loadWorkbenchProjects();
+      }
+    });
+  } catch (err) {
+    detailEl.innerHTML = `<p class="muted-hint">Error loading project: ${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function initWorkbenchModal() {
+  const modal = document.getElementById("workbenchModal");
+  document.getElementById("btnOpenWorkbench")?.addEventListener("click", () => openWorkbenchModal("concepts"));
+  document.getElementById("btnCloseWorkbench")?.addEventListener("click", () => modal?.classList.add("hidden"));
+  modal?.addEventListener("click", (e) => {
+    if (e.target === modal) modal.classList.add("hidden");
+  });
+
+  document.querySelectorAll("[data-wb-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.wbTab;
+      _switchWorkbenchTab(tab);
+      if (tab === "concepts") _loadWorkbenchConcepts();
+      else _loadWorkbenchProjects();
+    });
+  });
+
+  document.getElementById("wbConceptFilter")?.addEventListener("input", _renderWorkbenchConceptChips);
+  document.getElementById("wbConceptColor")?.addEventListener("change", () => {
+    if (_wbState.selectedConcept) _loadConceptEntries(_wbState.selectedConcept);
+  });
+  document.getElementById("btnExportConceptMd")?.addEventListener("click", () => {
+    if (!_wbState.selectedConcept) return;
+    const color = document.getElementById("wbConceptColor")?.value || "";
+    const qs = color ? `?color=${encodeURIComponent(color)}` : "";
+    window.open(`/api/concepts/${encodeURIComponent(_wbState.selectedConcept)}/export.md${qs}`, "_blank");
+  });
+
+  document.getElementById("wbConceptChips")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-wb-concept]");
+    if (btn) _loadConceptEntries(btn.dataset.wbConcept);
+  });
+
+  document.getElementById("wbConceptEntries")?.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest("[data-wb-copy-cite]");
+    if (copyBtn) {
+      try {
+        await navigator.clipboard.writeText(copyBtn.dataset.wbCopyCite || "");
+        showToast("Copied quote & Chicago 18th citation!");
+      } catch (_) {}
+      return;
+    }
+    const jumpEl = e.target.closest("[data-wb-jump-book]");
+    if (jumpEl) {
+      const bid = jumpEl.dataset.wbJumpBook;
+      const ch = parseInt(jumpEl.dataset.wbJumpCh || "0", 10);
+      const pg = parseInt(jumpEl.dataset.wbJumpPage || "0", 10);
+      const phrase = jumpEl.dataset.wbJumpText || "";
+      modal?.classList.add("hidden");
+      openBook(bid, { chapterIndex: ch, pageNumber: pg || undefined, highlightPhrase: phrase });
+    }
+  });
+
+  document.getElementById("btnCreateProject")?.addEventListener("click", async () => {
+    const inp = document.getElementById("wbNewProjectName");
+    const name = inp?.value.trim() || "";
+    if (!name) return;
+    const bookIds = state.activeBook ? [state.activeBook.id] : [];
+    const res = await fetch("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, book_ids: bookIds }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      showToast(`Failed to create project: ${data.error || res.statusText}`);
+      return;
+    }
+    if (inp) inp.value = "";
+    _wbState.selectedProjectId = data.project.id;
+    showToast(`Created project "${name}".`);
+    await _loadWorkbenchProjects();
+  });
+
+  document.getElementById("wbProjectsList")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-wb-proj]");
+    if (btn) _loadProjectDetail(btn.dataset.wbProj);
+  });
+
+  document.getElementById("wbProjectDetail")?.addEventListener("click", async (e) => {
+    const zipBtn = e.target.closest("[data-wb-export-zip]");
+    if (zipBtn) {
+      window.open(`/api/projects/${encodeURIComponent(zipBtn.dataset.wbExportZip)}/export.zip`, "_blank");
+      return;
+    }
+    const delProjBtn = e.target.closest("[data-wb-del-proj]");
+    if (delProjBtn) {
+      if (!window.confirm("Delete this Research Project and its saved memos? (Your books and highlights are NOT deleted.)")) return;
+      await fetch(`/api/projects/${encodeURIComponent(delProjBtn.dataset.wbDelProj)}`, { method: "DELETE" });
+      _wbState.selectedProjectId = "";
+      showToast("Project deleted.");
+      await _loadWorkbenchProjects();
+      return;
+    }
+    const rmBookBtn = e.target.closest("[data-wb-rm-book]");
+    if (rmBookBtn && _wbState.selectedProjectId) {
+      await fetch(
+        `/api/projects/${encodeURIComponent(_wbState.selectedProjectId)}/books/${encodeURIComponent(rmBookBtn.dataset.wbRmBook)}`,
+        { method: "DELETE" }
+      );
+      await _loadWorkbenchProjects();
+      return;
+    }
+    const openBookEl = e.target.closest("[data-wb-open-book]");
+    if (openBookEl) {
+      modal?.classList.add("hidden");
+      openBook(openBookEl.dataset.wbOpenBook);
+      return;
+    }
+    const delMemoBtn = e.target.closest("[data-wb-del-memo]");
+    if (delMemoBtn && _wbState.selectedProjectId) {
+      await fetch(
+        `/api/projects/${encodeURIComponent(_wbState.selectedProjectId)}/memos/${encodeURIComponent(delMemoBtn.dataset.wbDelMemo)}`,
+        { method: "DELETE" }
+      );
+      await _loadWorkbenchProjects();
+    }
+  });
+
+  document.getElementById("btnSaveCompareToProject")?.addEventListener("click", async () => {
+    if (!_lastCompareResult) return;
+    const pid = document.getElementById("compareTargetProject")?.value;
+    if (!pid) {
+      showToast("Create a project in Workbench first.");
+      return;
+    }
+    const res = await fetch(`/api/projects/${encodeURIComponent(pid)}/memos`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: `Comparison: ${_lastCompareResult.topic}`,
+        memo_type: "comparison",
+        book_ids: _lastCompareResult.book_ids,
+        content: _lastCompareResult.content,
+        model: _lastCompareResult.model,
+      }),
+    });
+    if (res.ok) {
+      for (const bid of _lastCompareResult.book_ids) {
+        await fetch(`/api/projects/${encodeURIComponent(pid)}/books`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ book_id: bid }),
+        }).catch(() => {});
+      }
+      showToast("Comparison saved to project!");
+    } else {
+      showToast("Failed to save comparison.");
+    }
+  });
+}
+
 (async function init() {
   applyTheme(state.theme);
   updateTypography(0, state.fontFamily);
@@ -4165,9 +5020,6 @@ function initPdfAndShelfControls() {
     // ignore
   }
   await loadStatus();
-  if (el.googleClientId !== undefined) {
-    // no-op
-  }
   if (new URLSearchParams(window.location.search).get("drive_connected") === "1") {
     showToast("Google Drive connected via Cloud OAuth!");
     window.history.replaceState({}, "", "/");

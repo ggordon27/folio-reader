@@ -32,6 +32,37 @@ _SELF_CLOSING_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_DANGEROUS_TAG_BLOCK_RE = re.compile(
+    r"<(script|iframe|object|embed|applet|form)[^>]*>.*?</\1>",
+    flags=re.IGNORECASE | re.DOTALL,
+)
+_DANGEROUS_TAG_SELF_RE = re.compile(
+    r"<(?:script|iframe|object|embed|applet|base)\b[^>]*?/?>",
+    flags=re.IGNORECASE,
+)
+_META_REFRESH_RE = re.compile(
+    r"<meta\b[^>]*http-equiv\s*=\s*['\"]?\s*refresh\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+_EVENT_HANDLER_ATTR_RE = re.compile(
+    r"\s+on[a-z0-9_-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
+    flags=re.IGNORECASE,
+)
+_DANGEROUS_URL_ATTR_RE = re.compile(
+    r"\b(href|src|xlink:href|action|formaction)\s*=\s*([\"'])\s*(?:javascript|vbscript|data\s*:\s*text/html)[^\"']*\2",
+    flags=re.IGNORECASE,
+)
+
+
+def _sanitize_epub_html(html_text: str) -> str:
+    """Strips executable script/frame/handler vectors from untrusted EPUB XHTML."""
+    text = _DANGEROUS_TAG_BLOCK_RE.sub("", html_text)
+    text = _DANGEROUS_TAG_SELF_RE.sub("", text)
+    text = _META_REFRESH_RE.sub("", text)
+    text = _EVENT_HANDLER_ATTR_RE.sub("", text)
+    text = _DANGEROUS_URL_ATTR_RE.sub(r'\1="#"', text)
+    return text
+
 
 def strip_ns(tag: str) -> str:
     if "}" in tag:
@@ -207,6 +238,7 @@ def read_epub_resource(book_id: str, rel_path: str) -> Optional[Tuple[bytes, str
             lambda m: f"<{m.group(1)}{m.group(2) or ''}></{m.group(1)}>",
             text,
         )
+        text = _sanitize_epub_html(text)
         raw = text.encode("utf-8")
 
     # Cache resources up to 2 MB each to keep memory bounded
@@ -278,9 +310,14 @@ def parse_epub_from_zip(epub_path: Path) -> Tuple[dict, List[Tuple[int, str, str
 
         title = ""
         subtitle = ""
+        title_elements: List[Tuple[str, str]] = []
+        title_types: Dict[str, str] = {}
         creators: List[str] = []
         publisher = ""
         identifier = ""
+        isbn = ""
+        doi = ""
+        pub_year = ""
         language = "en"
         cover_meta_id = ""
 
@@ -297,21 +334,48 @@ def parse_epub_from_zip(epub_path: Path) -> Tuple[dict, List[Tuple[int, str, str
                     mname = strip_ns(m.tag)
                     text_val = _clean_text(m.text or "")
                     if mname == "title" and text_val:
-                        if not title:
-                            title = text_val
-                        elif not subtitle:
-                            subtitle = text_val
+                        title_elements.append((m.attrib.get("id", ""), text_val))
                     elif mname == "creator" and text_val:
                         creators.append(text_val)
                     elif mname == "publisher" and text_val and not publisher:
                         publisher = text_val
-                    elif mname == "identifier" and text_val and not identifier:
-                        identifier = text_val
+                    elif mname == "date" and text_val and not pub_year:
+                        ym = re.search(r"\b(1[5-9]\d{2}|20\d{2})\b", text_val)
+                        if ym:
+                            pub_year = ym.group(1)
+                    elif mname == "identifier" and text_val:
+                        if not identifier:
+                            identifier = text_val
+                        low_id = text_val.lower()
+                        scheme = " ".join(v.lower() for v in m.attrib.values())
+                        if not isbn and ("isbn" in low_id or "isbn" in scheme or re.match(r"^(?:97[89][-\s]?)?\d[-\d\s]{8,14}[\dxX]$", text_val)):
+                            digits = re.sub(r"[^0-9Xx]", "", text_val)
+                            if len(digits) in (10, 13):
+                                isbn = digits
+                        if not doi:
+                            dm = re.search(r"\b(10\.\d{4,9}/[^\s\"'<>]+)", text_val)
+                            if dm:
+                                doi = dm.group(1).rstrip(".,;)")
                     elif mname == "language" and text_val:
                         language = text_val
                     elif mname == "meta":
                         if m.attrib.get("name") == "cover" and m.attrib.get("content"):
                             cover_meta_id = m.attrib.get("content")
+                        if m.attrib.get("property") == "title-type" and m.attrib.get("refines"):
+                            ref_id = m.attrib["refines"].lstrip("#")
+                            title_types[ref_id] = (m.text or "").strip().lower()
+                # Resolve main title + subtitle using EPUB3 title-type refinements when present
+                for tid, tval in title_elements:
+                    ttype = title_types.get(tid, "")
+                    if ttype == "main" and not title:
+                        title = tval
+                    elif ttype == "subtitle" and not subtitle:
+                        subtitle = tval
+                for _, tval in title_elements:
+                    if not title:
+                        title = tval
+                    elif not subtitle and tval != title:
+                        subtitle = tval
             elif cname == "manifest":
                 for item in child:
                     if strip_ns(item.tag) == "item":
@@ -469,6 +533,10 @@ def parse_epub_from_zip(epub_path: Path) -> Tuple[dict, List[Tuple[int, str, str
             "title": full_title,
             "author": ", ".join(creators) if creators else "Unknown Author",
             "publisher": publisher,
+            "pub_year": pub_year,
+            "isbn": isbn,
+            "doi": doi,
+            "entry_type": "book",
             "language": language,
             "identifier": identifier,
             "opf_dir": opf_dir,
@@ -561,66 +629,116 @@ def search_book_passages_fts(book_id: str, query: str, max_results: int = 8) -> 
         conn.close()
 
 
-def search_all_books_and_notes(query: str, max_results: int = 30) -> dict:
-    """Instant FTS5 search across all saved annotations and all cached books."""
-    q = query.strip()
-    if not q:
-        return {"annotation_matches": [], "book_matches": []}
+def search_all_books_and_notes(
+    query: str,
+    max_results: int = 30,
+    color: str = "",
+    tag: str = "",
+    concept: str = "",
+    author: str = "",
+    fmt: str = "",
+    project_id: str = "",
+) -> dict:
+    """Instant faceted FTS5 search across all saved annotations and indexed books."""
+    q = (query or "").strip()
+    color_f = (color or "").strip().lower()
+    tag_f = (tag or "").strip()
+    concept_f = (concept or "").strip().lstrip("#").lower()
+    author_f = (author or "").strip()
+    fmt_f = (fmt or "").strip().lower()
+    project_f = (project_id or "").strip()
 
-    fts_q = build_fts_query(q)
+    if not q and not (color_f or tag_f or concept_f or author_f or project_f):
+        return {"annotation_matches": [], "book_matches": [], "unindexed_count": 0}
+
+    fts_q = build_fts_query(q) if q else ""
     conn = get_db()
     try:
-        downloaded_ids = [
+        downloaded_ids = {
             r["id"]
             for r in conn.execute("SELECT id FROM books WHERE downloaded = 1").fetchall()
-        ]
+        }
         indexed_ids = {
             r["book_id"]
             for r in conn.execute("SELECT DISTINCT book_id FROM chapter_text_fts").fetchall()
         }
-    finally:
-        conn.close()
+        unindexed_count = len(downloaded_ids - indexed_ids)
 
-    # Lazily index any previously cached books that aren't in FTS5 yet
-    for bid in downloaded_ids:
-        if bid not in indexed_ids:
-            ensure_book_fts_indexed(bid)
+        # Build shared book-level WHERE filters
+        book_where = []
+        book_params: list = []
+        if tag_f:
+            book_where.append("COALESCE(b.tags, '[]') LIKE ?")
+            book_params.append(f'%"{tag_f}"%')
+        if author_f:
+            book_where.append("LOWER(COALESCE(b.author, '')) LIKE ?")
+            book_params.append(f"%{author_f.lower()}%")
+        if fmt_f in ("epub", "pdf"):
+            book_where.append("LOWER(COALESCE(b.format, 'epub')) = ?")
+            book_params.append(fmt_f)
+        if project_f:
+            book_where.append("EXISTS (SELECT 1 FROM project_books pb WHERE pb.project_id = ? AND pb.book_id = b.id)")
+            book_params.append(project_f)
 
-    conn = get_db()
-    try:
+        ann_where = list(book_where)
+        ann_params = list(book_params)
+        if color_f:
+            ann_where.append("LOWER(COALESCE(a.color, 'yellow')) = ?")
+            ann_params.append(color_f)
+        if concept_f:
+            ann_where.append("LOWER(COALESCE(a.tags, '[]')) LIKE ?")
+            ann_params.append(f'%"{concept_f}"%')
+
+        ann_filter_sql = (" AND " + " AND ".join(ann_where)) if ann_where else ""
+        book_filter_sql = (" AND " + " AND ".join(book_where)) if book_where else ""
+
         ann_rows = []
         if fts_q:
             ann_rows = conn.execute(
-                """
+                f"""
                 SELECT a.*, b.title AS book_title, b.author AS book_author, b.name AS book_name
                 FROM annotations_fts f
                 JOIN annotations a ON a.id = f.ann_id
                 JOIN books b ON a.book_id = b.id
-                WHERE annotations_fts MATCH ?
+                WHERE annotations_fts MATCH ?{ann_filter_sql}
                 ORDER BY bm25(annotations_fts)
                 LIMIT ?
                 """,
-                (fts_q, max_results),
+                [fts_q, *ann_params, max_results],
             ).fetchall()
 
         if not ann_rows:
-            like_q = f"%{q}%"
-            ann_rows = conn.execute(
-                """
-                SELECT a.*, b.title AS book_title, b.author AS book_author, b.name AS book_name
-                FROM annotations a
-                JOIN books b ON a.book_id = b.id
-                WHERE a.selected_text LIKE ? OR a.note LIKE ? OR a.gemini_response LIKE ?
-                ORDER BY a.updated_at DESC
-                LIMIT ?
-                """,
-                (like_q, like_q, like_q, max_results),
-            ).fetchall()
+            if q:
+                like_q = f"%{q}%"
+                ann_rows = conn.execute(
+                    f"""
+                    SELECT a.*, b.title AS book_title, b.author AS book_author, b.name AS book_name
+                    FROM annotations a
+                    JOIN books b ON a.book_id = b.id
+                    WHERE (a.selected_text LIKE ? OR a.note LIKE ? OR a.gemini_response LIKE ? OR COALESCE(a.tags, '') LIKE ?){ann_filter_sql}
+                    ORDER BY a.updated_at DESC
+                    LIMIT ?
+                    """,
+                    [like_q, like_q, like_q, like_q, *ann_params, max_results],
+                ).fetchall()
+            else:
+                where_clause = ("WHERE " + " AND ".join(ann_where)) if ann_where else ""
+                ann_rows = conn.execute(
+                    f"""
+                    SELECT a.*, b.title AS book_title, b.author AS book_author, b.name AS book_name
+                    FROM annotations a
+                    JOIN books b ON a.book_id = b.id
+                    {where_clause}
+                    ORDER BY a.updated_at DESC
+                    LIMIT ?
+                    """,
+                    [*ann_params, max_results],
+                ).fetchall()
 
         book_matches = []
-        if fts_q:
+        if fts_q and not color_f and not concept_f:
             bm_rows = conn.execute(
-                """
+                f"""
                 SELECT f.book_id,
                        b.title AS book_title,
                        b.author AS book_author,
@@ -631,11 +749,11 @@ def search_all_books_and_notes(query: str, max_results: int = 30) -> dict:
                        -bm25(chapter_text_fts) AS score
                 FROM chapter_text_fts f
                 JOIN books b ON b.id = f.book_id
-                WHERE chapter_text_fts MATCH ?
+                WHERE chapter_text_fts MATCH ?{book_filter_sql}
                 ORDER BY bm25(chapter_text_fts)
                 LIMIT ?
                 """,
-                (fts_q, max_results),
+                [fts_q, *book_params, max_results],
             ).fetchall()
             book_matches = [
                 {
@@ -653,6 +771,7 @@ def search_all_books_and_notes(query: str, max_results: int = 30) -> dict:
         return {
             "annotation_matches": [dict(r) for r in ann_rows],
             "book_matches": book_matches,
+            "unindexed_count": unindexed_count,
         }
     finally:
         conn.close()

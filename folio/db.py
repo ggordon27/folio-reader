@@ -149,29 +149,39 @@ def _reclaim_disk_space_if_needed(min_free_mb: int = 200):
         print(f"Pruned {removed_covers} cached cover thumbnails.", flush=True)
 
     # 2. If still low, prune cached book archives (100% re-downloadable from Drive)
+    pruned_books = False
     try:
         free_mb = shutil.disk_usage(DATA_DIR).free / (1024 * 1024)
     except OSError:
-        return
+        return pruned_books
     if free_mb < min_free_mb and BOOKS_DIR.is_dir():
         removed_books = 0
         for bdir in BOOKS_DIR.iterdir():
             if bdir.is_dir():
                 shutil.rmtree(bdir, ignore_errors=True)
                 removed_books += 1
+        if removed_books:
+            pruned_books = True
         print(f"Pruned {removed_books} cached book directories.", flush=True)
+    return pruned_books
 
 
 def init_db():
     ensure_data_dirs()
     migrate_legacy_data_if_needed()
-    _reclaim_disk_space_if_needed(min_free_mb=200)
+    pruned_books = bool(_reclaim_disk_space_if_needed(min_free_mb=200))
 
     try:
         conn = get_db()
+        conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.OperationalError as exc:
-        print(f"SQLite open warning ({exc}) — attempting WAL/SHM recovery...", flush=True)
-        _reclaim_disk_space_if_needed(min_free_mb=500)
+        print(f"SQLite open/WAL warning ({exc}) — attempting WAL/SHM recovery...", flush=True)
+        try:
+            conn.close()
+        except Exception:
+            pass
+        if _reclaim_disk_space_if_needed(min_free_mb=500):
+            pruned_books = True
         shm_path = Path(f"{DB_PATH}-shm")
         if shm_path.exists():
             try:
@@ -179,9 +189,9 @@ def init_db():
             except OSError:
                 pass
         conn = get_db()
+        conn.execute("PRAGMA journal_mode=WAL")
     try:
         with conn:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -303,12 +313,70 @@ def init_db():
                 conn.execute("ALTER TABLE books ADD COLUMN pdf_category TEXT DEFAULT ''")
             if "page_count" not in cols:
                 conn.execute("ALTER TABLE books ADD COLUMN page_count INTEGER DEFAULT 0")
+            if "md_drive_id" not in cols:
+                conn.execute("ALTER TABLE books ADD COLUMN md_drive_id TEXT DEFAULT ''")
+            if "annotations_dirty_at" not in cols:
+                conn.execute("ALTER TABLE books ADD COLUMN annotations_dirty_at TEXT DEFAULT ''")
+            # Rich bibliographic & PDF pagination columns
+            for col_name, col_def in (
+                ("pub_year", "TEXT DEFAULT ''"),
+                ("entry_type", "TEXT DEFAULT ''"),
+                ("container_title", "TEXT DEFAULT ''"),
+                ("volume", "TEXT DEFAULT ''"),
+                ("issue", "TEXT DEFAULT ''"),
+                ("pages", "TEXT DEFAULT ''"),
+                ("place", "TEXT DEFAULT ''"),
+                ("edition", "TEXT DEFAULT ''"),
+                ("doi", "TEXT DEFAULT ''"),
+                ("isbn", "TEXT DEFAULT ''"),
+                ("page_offset", "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE books ADD COLUMN {col_name} {col_def}")
+            if pruned_books:
+                conn.execute("UPDATE books SET downloaded = 0")
 
             ann_cols = {r["name"] for r in conn.execute("PRAGMA table_info(annotations)").fetchall()}
             if "page_number" not in ann_cols:
                 conn.execute("ALTER TABLE annotations ADD COLUMN page_number TEXT DEFAULT ''")
             if "pdf_page" not in ann_cols:
                 conn.execute("ALTER TABLE annotations ADD COLUMN pdf_page INTEGER DEFAULT 0")
+            if "tags" not in ann_cols:
+                conn.execute("ALTER TABLE annotations ADD COLUMN tags TEXT DEFAULT '[]'")
+
+            # Phase 4: Persistent Research Projects / Dossiers & Comparative Memos
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_books (
+                    project_id TEXT NOT NULL,
+                    book_id TEXT NOT NULL,
+                    role TEXT DEFAULT 'source',
+                    notes TEXT DEFAULT '',
+                    added_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, book_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS project_memos (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    memo_type TEXT DEFAULT 'comparison',
+                    book_ids TEXT DEFAULT '[]',
+                    content TEXT NOT NULL,
+                    model TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
 
             # One-time backfill of pdf_page for existing PDF annotations so editing citation strings never hides highlights
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'annotations_pdf_page_backfill_v1'").fetchone():
@@ -595,13 +663,54 @@ def delete_annotation_fts(ann_id: str, conn: Optional[sqlite3.Connection] = None
             conn.close()
 
 
+def parse_concept_tags(raw) -> list:
+    """Normalizes annotation concept tags into a deduplicated list of clean lowercase strings (without leading #)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s.startswith("["):
+            try:
+                raw = json.loads(s)
+            except Exception:
+                raw = re.split(r"[,;\n]+", s)
+        else:
+            raw = re.split(r"[,;\n]+", s)
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        t = re.sub(r"\s+", "-", str(item or "").strip().lstrip("#").lower())
+        t = re.sub(r"[^a-z0-9_\-]", "", t).strip("-_")[:48]
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out[:20]
+
+
 def build_fts_query(raw_query: str) -> str:
-    """Converts a user search string into a safe FTS5 MATCH query."""
-    tokens = re.findall(r"\w+", raw_query.strip(), flags=re.UNICODE)
-    if not tokens:
+    """
+    Converts a user search string into a safe FTS5 MATCH query.
+    Preserves double-quoted "exact phrases" while prefix-matching bare terms.
+    """
+    q = (raw_query or "").strip()
+    if not q:
         return ""
-    # Prefix-match each token with implicit AND for responsive scholarly search
-    return " ".join(f'"{t}"*' for t in tokens[:12])
+    clauses = []
+    # Extract double-quoted exact phrases first
+    def _take_phrase(match):
+        words = re.findall(r"\w+", match.group(1), flags=re.UNICODE)
+        if words:
+            clauses.append('"' + " ".join(words[:10]) + '"')
+        return " "
+
+    remainder = re.sub(r'"([^"]+)"', _take_phrase, q)
+    for tok in re.findall(r"\w+", remainder, flags=re.UNICODE)[:12]:
+        clauses.append(f'"{tok}"*')
+    return " ".join(clauses[:14])
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -625,6 +734,12 @@ def set_setting(key: str, value: str):
             )
     finally:
         conn.close()
+    if key in ("folio_passcode", "folio_session_secret"):
+        try:
+            from .auth import invalidate_auth_cache
+            invalidate_auth_cache()
+        except Exception:
+            pass
 
 
 def resolve_gemini_api_key() -> str:

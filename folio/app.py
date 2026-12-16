@@ -31,6 +31,7 @@ from .db import (
     get_progress_summary_for_book,
     get_setting,
     init_db,
+    parse_concept_tags,
     parse_pdf_page_number,
     resolve_gemini_api_key,
     set_setting,
@@ -65,8 +66,17 @@ from .epub import (
     search_all_books_and_notes,
     search_book_passages_fts,
 )
-from .export import companion_filename_for, format_annotations_markdown, format_bibtex
+from .export import (
+    build_project_export_zip,
+    companion_filename_for,
+    format_annotations_markdown,
+    format_bibtex,
+    format_chicago_citation,
+    format_concept_ledger_markdown,
+    format_csl_json,
+)
 from .gemini import call_gemini_interactions_api, stream_gemini_interactions_api
+from .pdf_reader import lookup_crossref_doi
 
 
 @asynccontextmanager
@@ -117,9 +127,11 @@ _LOGIN_MAX_FAILS = 10
 
 
 def _client_ip(request: Request) -> str:
-    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if fwd:
-        return fwd
+    fwd_header = request.headers.get("x-forwarded-for") or ""
+    if fwd_header:
+        parts = [p.strip() for p in fwd_header.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
     return request.client.host if request.client else "unknown"
 
 
@@ -132,13 +144,22 @@ def _check_login_rate_limit(ip: str) -> bool:
     now = time.time()
     with _LOGIN_FAIL_LOCK:
         stamps = [t for t in _LOGIN_FAILURES.get(ip, []) if now - t < _LOGIN_WINDOW_SECS]
-        _LOGIN_FAILURES[ip] = stamps
+        if stamps:
+            _LOGIN_FAILURES[ip] = stamps
+        else:
+            _LOGIN_FAILURES.pop(ip, None)
         return len(stamps) >= _LOGIN_MAX_FAILS
 
 
 def _record_login_failure(ip: str):
     now = time.time()
     with _LOGIN_FAIL_LOCK:
+        if len(_LOGIN_FAILURES) > 1000:
+            stale = [k for k, v in _LOGIN_FAILURES.items() if not v or now - v[-1] >= _LOGIN_WINDOW_SECS]
+            for k in stale:
+                _LOGIN_FAILURES.pop(k, None)
+            if len(_LOGIN_FAILURES) > 1000:
+                _LOGIN_FAILURES.clear()
         stamps = [t for t in _LOGIN_FAILURES.get(ip, []) if now - t < _LOGIN_WINDOW_SECS]
         stamps.append(now)
         _LOGIN_FAILURES[ip] = stamps
@@ -442,7 +463,13 @@ def api_books_sync(scope: str = Query("epub")):
         books = sync_library_from_drive(allow_cache_fallback=False)
         if scope == "all":
             pdf_res = sync_pdfs_from_drive()
-            return pdf_res
+            all_books = get_all_books()
+            return {
+                **pdf_res,
+                "books": all_books,
+                "epub_count": len(books),
+                "uncompiled_folders": list_uncompiled_folders(),
+            }
         return {"books": books, "uncompiled_folders": list_uncompiled_folders()}
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -463,6 +490,7 @@ def api_pdfs_sync():
 
 @app.post("/api/pdfs/compile/{folder_id}")
 def api_compile_uncompiled_folder(folder_id: str):
+    folder_id = _require_valid_book_id(folder_id)
     try:
         return compile_uncompiled_folder_to_drive(folder_id)
     except Exception as exc:
@@ -470,8 +498,24 @@ def api_compile_uncompiled_folder(folder_id: str):
 
 
 @app.get("/api/search")
-def api_global_search(q: str = Query("")):
-    return search_all_books_and_notes(q.strip())
+def api_global_search(
+    q: str = Query(""),
+    color: str = Query(""),
+    tag: str = Query(""),
+    concept: str = Query(""),
+    author: str = Query(""),
+    fmt: str = Query(""),
+    project_id: str = Query(""),
+):
+    return search_all_books_and_notes(
+        q.strip(),
+        color=color,
+        tag=tag,
+        concept=concept,
+        author=author,
+        fmt=fmt,
+        project_id=project_id,
+    )
 
 
 @app.get("/api/books/hidden")
@@ -642,7 +686,7 @@ def api_book_tags(book_id: str, body: Optional[Dict[str, Any]] = Body(default=No
 def api_add_bookmark(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
     book_id = _require_valid_book_id(book_id)
     data = body or {}
-    bm_id = data.get("id") or f"bm_{int(datetime.now().timestamp() * 1000)}"
+    bm_id = data.get("id") or f"bm_{secrets.token_hex(8)}"
     ch_idx = int(data.get("chapter_index", 0))
     ch_title = (data.get("chapter_title") or "").strip()
     scroll_pct = float(data.get("scroll_percent", 0.0))
@@ -659,12 +703,15 @@ def api_add_bookmark(book_id: str, body: Optional[Dict[str, Any]] = Body(default
                 ON CONFLICT(id) DO UPDATE SET
                     label = excluded.label,
                     scroll_percent = excluded.scroll_percent
+                WHERE bookmarks.book_id = excluded.book_id
                 """,
                 (bm_id, book_id, ch_idx, ch_title, scroll_pct, label, excerpt, now_iso),
             )
-        bm_row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bm_id,)).fetchone()
+        bm_row = conn.execute("SELECT * FROM bookmarks WHERE id = ? AND book_id = ?", (bm_id, book_id)).fetchone()
     finally:
         conn.close()
+    if not bm_row:
+        raise HTTPException(status_code=409, detail="Bookmark ID belongs to another book")
     return {"bookmark": dict(bm_row)}
 
 
@@ -687,27 +734,32 @@ def api_delete_bookmark(book_id: str, bm_id: str):
 def api_upsert_annotation(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
     book_id = _require_valid_book_id(book_id)
     data = body or {}
-    ann_id = data.get("id") or f"ann_{int(datetime.now().timestamp() * 1000)}"
+    ann_id = data.get("id") or f"ann_{secrets.token_hex(8)}"
     now_iso = datetime.now(timezone.utc).isoformat()
     page_number = str(data.get("page_number") or "")
     pdf_page = int(data.get("pdf_page") or 0)
     if pdf_page <= 0 and page_number:
         pdf_page = parse_pdf_page_number(page_number)
+    has_tags_field = "tags" in data
+    clean_tags = parse_concept_tags(data.get("tags")) if has_tags_field else None
+    tags_json = json.dumps(clean_tags, ensure_ascii=False) if clean_tags is not None else "[]"
     conn = get_db()
     try:
         with conn:
             conn.execute(
                 """
                 INSERT INTO annotations
-                (id, book_id, chapter_index, chapter_href, chapter_title, page_number, pdf_page, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, book_id, chapter_index, chapter_href, chapter_title, page_number, pdf_page, selected_text, note, gemini_response, color, occurrence_index, tags, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     page_number = COALESCE(NULLIF(excluded.page_number, ''), annotations.page_number),
                     pdf_page = CASE WHEN excluded.pdf_page > 0 THEN excluded.pdf_page ELSE annotations.pdf_page END,
                     note = excluded.note,
                     gemini_response = excluded.gemini_response,
                     color = excluded.color,
+                    tags = CASE WHEN ? THEN excluded.tags ELSE COALESCE(annotations.tags, '[]') END,
                     updated_at = excluded.updated_at
+                WHERE annotations.book_id = excluded.book_id
                 """,
                 (
                     ann_id,
@@ -722,13 +774,18 @@ def api_upsert_annotation(book_id: str, body: Optional[Dict[str, Any]] = Body(de
                     data.get("gemini_response", ""),
                     data.get("color", "yellow"),
                     int(data.get("occurrence_index", 0)),
+                    tags_json,
                     now_iso,
                     now_iso,
+                    1 if has_tags_field else 0,
                 ),
             )
-            row = conn.execute("SELECT * FROM annotations WHERE id = ?", (ann_id,)).fetchone()
+            row = conn.execute("SELECT * FROM annotations WHERE id = ? AND book_id = ?", (ann_id, book_id)).fetchone()
+            if not row:
+                raise HTTPException(status_code=409, detail="Annotation ID belongs to another book")
             ann_dict = dict(row)
             upsert_annotation_fts(ann_dict, conn=conn)
+            conn.execute("UPDATE books SET annotations_dirty_at = ? WHERE id = ?", (now_iso, book_id))
     finally:
         conn.close()
     schedule_book_auto_sync(book_id)
@@ -738,11 +795,13 @@ def api_upsert_annotation(book_id: str, body: Optional[Dict[str, Any]] = Body(de
 @app.delete("/api/books/{book_id}/annotations/{ann_id}")
 def api_delete_annotation(book_id: str, ann_id: str):
     book_id = _require_valid_book_id(book_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db()
     try:
         with conn:
             conn.execute("DELETE FROM annotations WHERE id = ? AND book_id = ?", (ann_id, book_id))
             delete_annotation_fts(ann_id, conn=conn)
+            conn.execute("UPDATE books SET annotations_dirty_at = ? WHERE id = ?", (now_iso, book_id))
     finally:
         conn.close()
     schedule_book_auto_sync(book_id)
@@ -800,11 +859,482 @@ def api_export_bib(book_id: str):
     )
 
 
+@app.get("/api/books/{book_id}/export.csl.json")
+def api_export_csl_json(book_id: str):
+    book_id = _require_valid_book_id(book_id)
+    conn = get_db()
+    try:
+        book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+    finally:
+        conn.close()
+    if not book_row:
+        return JSONResponse({"error": "Book not found", "code": "ERROR"}, status_code=404)
+    csl_text = format_csl_json(dict(book_row))
+    fname = companion_filename_for(book_row["name"], ".csl.json")
+    return Response(
+        content=csl_text.encode("utf-8"),
+        media_type="application/vnd.citationstyles.csl+json; charset=utf-8",
+        headers={"Content-Disposition": _content_disposition_attachment(fname)},
+    )
+
+
+_ALLOWED_META_STR_FIELDS = (
+    "title",
+    "author",
+    "publisher",
+    "pub_year",
+    "entry_type",
+    "container_title",
+    "volume",
+    "issue",
+    "pages",
+    "place",
+    "edition",
+    "doi",
+    "isbn",
+)
+
+
+@app.patch("/api/books/{book_id}/metadata")
+def api_update_book_metadata(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    updates: Dict[str, Any] = {}
+    for field in _ALLOWED_META_STR_FIELDS:
+        if field in data and data[field] is not None:
+            val = str(data[field]).strip()
+            if field == "entry_type" and val not in ("", "book", "article", "incollection"):
+                raise HTTPException(status_code=400, detail="Invalid entry_type")
+            updates[field] = val
+    if "page_offset" in data and data["page_offset"] is not None:
+        try:
+            updates["page_offset"] = int(data["page_offset"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="page_offset must be an integer") from exc
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="No metadata fields provided")
+
+    set_clauses = ", ".join(f"{k} = ?" for k in updates.keys())
+    params = list(updates.values()) + [book_id]
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute(f"UPDATE books SET {set_clauses}, meta_verified = 1 WHERE id = ?", params)
+        row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse({"error": "Book not found", "code": "ERROR"}, status_code=404)
+    book_dict = dict(row)
+    book_dict.pop("manifest_json", None)
+    return {"ok": True, "book": book_dict}
+
+
+@app.post("/api/books/{book_id}/lookup-doi")
+def api_lookup_book_doi(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    doi = str(data.get("doi") or "").strip()
+    if not doi:
+        raise HTTPException(status_code=400, detail="Provide a DOI")
+    meta = lookup_crossref_doi(doi)
+    if not meta:
+        return JSONResponse({"error": "No CrossRef record found for that DOI", "code": "NOT_FOUND"}, status_code=404)
+    return {"ok": True, "metadata": meta}
+
+
 @app.post("/api/books/{book_id}/export-gdoc")
 def api_export_gdoc(book_id: str):
     book_id = _require_valid_book_id(book_id)
     res = export_notes_to_gdoc(book_id)
     return {"ok": True, "doc": res}
+
+
+# --- Phase 4: Cross-Library Concept Ledger ---
+
+
+@app.get("/api/concepts")
+def api_list_concepts(project_id: str = Query("")):
+    proj = project_id.strip()
+    conn = get_db()
+    try:
+        if proj:
+            rows = conn.execute(
+                """
+                SELECT a.book_id, a.color, a.tags
+                FROM annotations a
+                JOIN project_books pb ON pb.book_id = a.book_id
+                WHERE pb.project_id = ? AND COALESCE(a.tags, '[]') != '[]' AND COALESCE(a.tags, '') != ''
+                """,
+                (proj,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT book_id, color, tags FROM annotations WHERE COALESCE(tags, '[]') != '[]' AND COALESCE(tags, '') != ''"
+            ).fetchall()
+    finally:
+        conn.close()
+
+    agg: Dict[str, dict] = {}
+    for r in rows:
+        c = (r["color"] or "yellow").lower()
+        for t in parse_concept_tags(r["tags"]):
+            entry = agg.setdefault(t, {"tag": t, "count": 0, "books": set(), "colors": {}})
+            entry["count"] += 1
+            entry["books"].add(r["book_id"])
+            entry["colors"][c] = entry["colors"].get(c, 0) + 1
+
+    concepts = [
+        {
+            "tag": v["tag"],
+            "count": v["count"],
+            "book_count": len(v["books"]),
+            "colors": v["colors"],
+        }
+        for v in agg.values()
+    ]
+    concepts.sort(key=lambda x: (-x["count"], x["tag"]))
+    return {"concepts": concepts}
+
+
+def _query_concept_entries(tag: str, color: str = "", project_id: str = "") -> List[dict]:
+    clean_tag = re.sub(r"[^a-z0-9_\-]", "", tag.strip().lstrip("#").lower())
+    if not clean_tag:
+        return []
+    color_f = (color or "").strip().lower()
+    proj_f = (project_id or "").strip()
+
+    where = ["LOWER(COALESCE(a.tags, '[]')) LIKE ?"]
+    params: list = [f'%"{clean_tag}"%']
+    if color_f:
+        where.append("LOWER(COALESCE(a.color, 'yellow')) = ?")
+        params.append(color_f)
+    if proj_f:
+        where.append("EXISTS (SELECT 1 FROM project_books pb WHERE pb.project_id = ? AND pb.book_id = a.book_id)")
+        params.append(proj_f)
+
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT a.*,
+                   b.name AS book_name, b.title AS book_title, b.author AS book_author,
+                   b.publisher AS book_publisher, b.pub_year AS book_pub_year,
+                   b.entry_type AS book_entry_type, b.container_title AS book_container_title,
+                   b.volume AS book_volume, b.issue AS book_issue, b.pages AS book_pages,
+                   b.place AS book_place, b.doi AS book_doi, b.pdf_category AS book_pdf_category
+            FROM annotations a
+            JOIN books b ON b.id = a.book_id
+            WHERE {' AND '.join(where)}
+            ORDER BY b.author ASC, b.title ASC, a.chapter_index ASC, a.created_at ASC
+            """,
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+
+    entries = []
+    for r in rows:
+        d = dict(r)
+        tags_list = parse_concept_tags(d.get("tags"))
+        if clean_tag not in tags_list:
+            continue
+        book_proxy = {
+            "name": d.get("book_name"),
+            "title": d.get("book_title"),
+            "author": d.get("book_author"),
+            "publisher": d.get("book_publisher"),
+            "pub_year": d.get("book_pub_year"),
+            "entry_type": d.get("book_entry_type"),
+            "container_title": d.get("book_container_title"),
+            "volume": d.get("book_volume"),
+            "issue": d.get("book_issue"),
+            "pages": d.get("book_pages"),
+            "place": d.get("book_place"),
+            "doi": d.get("book_doi"),
+            "pdf_category": d.get("book_pdf_category"),
+        }
+        d["tags_list"] = tags_list
+        d["chicago_citation"] = format_chicago_citation(book_proxy, page=d.get("page_number") or "")
+        entries.append(d)
+    return entries
+
+
+@app.get("/api/concepts/{tag}")
+def api_get_concept(tag: str, color: str = Query(""), project_id: str = Query("")):
+    clean_tag = re.sub(r"[^a-z0-9_\-]", "", tag.strip().lstrip("#").lower())
+    entries = _query_concept_entries(clean_tag, color=color, project_id=project_id)
+    return {"tag": clean_tag, "entries": entries, "count": len(entries)}
+
+
+@app.get("/api/concepts/{tag}/export.md")
+def api_export_concept_md(tag: str, color: str = Query(""), project_id: str = Query("")):
+    clean_tag = re.sub(r"[^a-z0-9_\-]", "", tag.strip().lstrip("#").lower()) or "concept"
+    entries = _query_concept_entries(clean_tag, color=color, project_id=project_id)
+    md_text = format_concept_ledger_markdown(clean_tag, entries)
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": _content_disposition_attachment(f"concept-{clean_tag}.md")},
+    )
+
+
+# --- Phase 4: Persistent Research Projects / Dossiers ---
+
+
+@app.get("/api/projects")
+def api_list_projects():
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT p.*,
+                   (SELECT COUNT(*) FROM project_books pb WHERE pb.project_id = p.id) AS book_count,
+                   (SELECT COUNT(*) FROM project_memos pm WHERE pm.project_id = p.id) AS memo_count
+            FROM projects p
+            ORDER BY p.updated_at DESC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    return {"projects": [dict(r) for r in rows]}
+
+
+@app.post("/api/projects")
+def api_create_project(body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    name = str(data.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Project name is required")
+    desc = str(data.get("description") or "").strip()
+    pid = f"proj_{secrets.token_hex(6)}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    book_ids = [_require_valid_book_id(b) for b in (data.get("book_ids") or []) if b]
+
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (pid, name, desc, now_iso, now_iso),
+            )
+            for bid in book_ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO project_books (project_id, book_id, role, notes, added_at) VALUES (?, ?, 'source', '', ?)",
+                    (pid, bid, now_iso),
+                )
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+    finally:
+        conn.close()
+    proj = dict(row)
+    proj["book_count"] = len(book_ids)
+    proj["memo_count"] = 0
+    return {"ok": True, "project": proj}
+
+
+@app.get("/api/projects/{project_id}")
+def api_get_project(project_id: str):
+    project_id = _require_valid_book_id(project_id)
+    conn = get_db()
+    try:
+        prow = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not prow:
+            return JSONResponse({"error": "Project not found", "code": "NOT_FOUND"}, status_code=404)
+        brows = conn.execute(
+            """
+            SELECT b.id, b.name, b.title, b.author, b.publisher, b.pub_year, b.format, b.entry_type,
+                   pb.role, pb.notes, pb.added_at,
+                   (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id) AS annotation_count
+            FROM project_books pb
+            JOIN books b ON b.id = pb.book_id
+            WHERE pb.project_id = ?
+            ORDER BY pb.added_at DESC
+            """,
+            (project_id,),
+        ).fetchall()
+        mrows = conn.execute(
+            "SELECT * FROM project_memos WHERE project_id = ? ORDER BY updated_at DESC",
+            (project_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        "project": dict(prow),
+        "books": [dict(r) for r in brows],
+        "memos": [dict(r) for r in mrows],
+    }
+
+
+@app.patch("/api/projects/{project_id}")
+def api_update_project(project_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    project_id = _require_valid_book_id(project_id)
+    data = body or {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updates = {}
+    if "name" in data and str(data["name"]).strip():
+        updates["name"] = str(data["name"]).strip()
+    if "description" in data:
+        updates["description"] = str(data["description"] or "").strip()
+    if not updates:
+        raise HTTPException(status_code=400, detail="Nothing to update")
+    set_sql = ", ".join(f"{k} = ?" for k in updates.keys())
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute(f"UPDATE projects SET {set_sql}, updated_at = ? WHERE id = ?", (*updates.values(), now_iso, project_id))
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return JSONResponse({"error": "Project not found", "code": "NOT_FOUND"}, status_code=404)
+    return {"ok": True, "project": dict(row)}
+
+
+@app.delete("/api/projects/{project_id}")
+def api_delete_project(project_id: str):
+    project_id = _require_valid_book_id(project_id)
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM project_books WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM project_memos WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/projects/{project_id}/books")
+def api_add_project_book(project_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    project_id = _require_valid_book_id(project_id)
+    data = body or {}
+    book_id = _require_valid_book_id(str(data.get("book_id") or ""))
+    role = str(data.get("role") or "source").strip()[:32]
+    notes = str(data.get("notes") or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO project_books (project_id, book_id, role, notes, added_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, book_id) DO UPDATE SET role = excluded.role, notes = excluded.notes
+                """,
+                (project_id, book_id, role, notes, now_iso),
+            )
+            conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now_iso, project_id))
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.delete("/api/projects/{project_id}/books/{book_id}")
+def api_remove_project_book(project_id: str, book_id: str):
+    project_id = _require_valid_book_id(project_id)
+    book_id = _require_valid_book_id(book_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM project_books WHERE project_id = ? AND book_id = ?", (project_id, book_id))
+            conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now_iso, project_id))
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/projects/{project_id}/memos")
+def api_save_project_memo(project_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    project_id = _require_valid_book_id(project_id)
+    data = body or {}
+    title = str(data.get("title") or "").strip()
+    content = str(data.get("content") or "").strip()
+    if not title or not content:
+        raise HTTPException(status_code=400, detail="Memo title and content are required")
+    memo_id = str(data.get("id") or f"memo_{secrets.token_hex(6)}")
+    memo_type = str(data.get("memo_type") or "comparison").strip()[:32]
+    book_ids = [_require_valid_book_id(b) for b in (data.get("book_ids") or []) if b]
+    model = str(data.get("model") or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO project_memos (id, project_id, title, memo_type, book_ids, content, model, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    memo_type = excluded.memo_type,
+                    content = excluded.content,
+                    updated_at = excluded.updated_at
+                WHERE project_memos.project_id = excluded.project_id
+                """,
+                (memo_id, project_id, title, memo_type, json.dumps(book_ids), content, model, now_iso, now_iso),
+            )
+            conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now_iso, project_id))
+        row = conn.execute("SELECT * FROM project_memos WHERE id = ? AND project_id = ?", (memo_id, project_id)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=409, detail="Memo ID belongs to another project")
+    return {"ok": True, "memo": dict(row)}
+
+
+@app.delete("/api/projects/{project_id}/memos/{memo_id}")
+def api_delete_project_memo(project_id: str, memo_id: str):
+    project_id = _require_valid_book_id(project_id)
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM project_memos WHERE id = ? AND project_id = ?", (memo_id, project_id))
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/projects/{project_id}/export.zip")
+def api_export_project_zip(project_id: str):
+    project_id = _require_valid_book_id(project_id)
+    conn = get_db()
+    try:
+        prow = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not prow:
+            return JSONResponse({"error": "Project not found", "code": "NOT_FOUND"}, status_code=404)
+        brows = conn.execute(
+            """
+            SELECT b.* FROM project_books pb
+            JOIN books b ON b.id = pb.book_id
+            WHERE pb.project_id = ?
+            ORDER BY b.author ASC, b.title ASC
+            """,
+            (project_id,),
+        ).fetchall()
+        books = [dict(r) for r in brows]
+        anns_by_book: Dict[str, List[dict]] = {}
+        for b in books:
+            arows = conn.execute(
+                "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
+                (b["id"],),
+            ).fetchall()
+            anns_by_book[b["id"]] = [dict(a) for a in arows]
+        mrows = conn.execute(
+            "SELECT * FROM project_memos WHERE project_id = ? ORDER BY created_at ASC",
+            (project_id,),
+        ).fetchall()
+        memos = [dict(m) for m in mrows]
+    finally:
+        conn.close()
+
+    zip_bytes = build_project_export_zip(dict(prow), books, anns_by_book, memos)
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", prow["name"]).strip() or "project"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": _content_disposition_attachment(f"{safe_name} - Folio Dossier.zip")},
+    )
 
 
 # --- Gemini Endpoints ---
@@ -891,7 +1421,7 @@ def api_argument_map(book_id: str, body: Optional[Dict[str, Any]] = Body(default
 @app.post("/api/gemini/compare")
 def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
     data = body or {}
-    book_ids = data.get("book_ids") or []
+    book_ids = [_require_valid_book_id(bid) for bid in (data.get("book_ids") or [])[:3]]
     topic = (data.get("topic") or "").strip()
     if len(book_ids) < 2 or not topic:
         return JSONResponse({"error": "Provide at least 2 book_ids and a topic", "code": "ERROR"}, status_code=400)
@@ -991,24 +1521,48 @@ def api_book_report(book_id: str, body: Optional[Dict[str, Any]] = Body(default=
 
     if mode == "gemini":
         model = data.get("model") or get_setting("gemini_model", "gemini-4-hydrogen")
-        sys_inst = (
-            f'You are an expert academic research assistant generating a formal Reading Report for "{book.get("title")}" by {book.get("author")}.\n'
-            "The reader uses a strict 5-color analytical coding system:\n"
-            "- BLUE (Critical Points): Key interventions or important components of the overall argument.\n"
-            "- YELLOW (Significant Points): Main ideas of paragraphs and supporting claims.\n"
-            "- RED (Critiques): The author's critiques of other scholarship and interlocutors.\n"
-            "- GREEN (Definitions): Key terms or operationalization of key variables.\n"
-            "- GREY (Concerns): Passages the reader disagrees with or finds confusing/ambiguous.\n\n"
-            "Synthesize the reader's color-coded highlights and notes into an executive scholarly Reading Report with dedicated sections:\n"
-            "1. **Core Thesis & Critical Interventions (from Blue & Yellow highlights)**\n"
-            "2. **Lexicon: Definitions & Operationalization of Key Variables (from Green highlights)**\n"
-            "3. **Historiographical & Theoretical Critiques: What the Author Says About Other Scholars (from Red highlights)**\n"
-            "4. **Critical Tensions, Concerns & Clarifications (addressing Grey highlights — unpack any confusing passages and evaluate the reader's disagreements)**\n"
-            "Quote directly from the reader's highlights and cite the chapter/section titles."
-        )
+        template = (data.get("template") or "synthesis").strip().lower()
+        if template == "abductive_source_note":
+            sys_inst = (
+                f'You are a critical social-scientific research collaborator drafting a rigorous Abductive Source Note for "{book.get("title")}" by {book.get("author")}.\n'
+                "Every factual claim or attribution MUST be grounded strictly in the reader's verbatim highlights below with exact chapter/page citations. Never invent quotes.\n"
+                "Structure the Source Note in Markdown with these sections:\n"
+                "1. **Core Argument, Stakes & Problematization** (what puzzle or orthodoxy the author intervenes against, from Blue & Yellow highlights)\n"
+                "2. **Method, Empirical Base & Evidentiary Limits** (what evidence/archive the author relies on, and what remains unexamined or bounded)\n"
+                "3. **Key Concepts, Definitions & Operationalizations** (structured glossary from Green highlights + concept tags)\n"
+                "4. **Interlocutors & Critiques of Scholarship** (who the author argues against and why, from Red highlights)\n"
+                "5. **Tensions, Silences & Reader Concerns** (unpack Grey highlights, conceptual friction, and open abductive questions for further inquiry)\n"
+                "6. **Usable Takeaways for Writing** (3–5 tight, citable points ready to drop into an essay or monograph)."
+            )
+        elif template == "symptomatic_critique":
+            sys_inst = (
+                f'You are a critical theorist conducting a Symptomatic Reading & Conceptual Audit of "{book.get("title")}" by {book.get("author")}.\n'
+                "Ground every observation strictly in the reader's verbatim highlights and notes below (cite chapter/page).\n"
+                "Structure the audit in Markdown with:\n"
+                "1. **Organizing Dualisms & Residual Categories** (where the text relies on binaries or leaves explanatory remainders)\n"
+                "2. **Conceptual Drift & Mediations** (how key terms from Green/Blue highlights shift across contexts)\n"
+                "3. **Productive Contradictions & Unresolved Tensions** (especially unpacking Red critiques and Grey concerns)\n"
+                "4. **Determinate Negation: What a Stronger Reconceptualization Would Require**."
+            )
+        else:
+            sys_inst = (
+                f'You are an expert academic research assistant generating a formal Reading Report for "{book.get("title")}" by {book.get("author")}.\n'
+                "The reader uses a strict 5-color analytical coding system:\n"
+                "- BLUE (Critical Points): Key interventions or important components of the overall argument.\n"
+                "- YELLOW (Significant Points): Main ideas of paragraphs and supporting claims.\n"
+                "- RED (Critiques): The author's critiques of other scholarship and interlocutors.\n"
+                "- GREEN (Definitions): Key terms or operationalization of key variables.\n"
+                "- GREY (Concerns): Passages the reader disagrees with or finds confusing/ambiguous.\n\n"
+                "Synthesize the reader's color-coded highlights and notes into an executive scholarly Reading Report with dedicated sections:\n"
+                "1. **Core Thesis & Critical Interventions (from Blue & Yellow highlights)**\n"
+                "2. **Lexicon: Definitions & Operationalization of Key Variables (from Green highlights)**\n"
+                "3. **Historiographical & Theoretical Critiques: What the Author Says About Other Scholars (from Red highlights)**\n"
+                "4. **Critical Tensions, Concerns & Clarifications (addressing Grey highlights — unpack any confusing passages and evaluate the reader's disagreements)**\n"
+                "Quote directly from the reader's highlights and cite the chapter/section titles."
+            )
         try:
             gem_res = call_gemini_interactions_api(
-                prompt=f"Here are all of the reader's color-coded highlights and notes for the book:\n\n{structured_md}\n\nPlease generate the comprehensive scholarly Reading Report.",
+                prompt=f"Here are all of the reader's color-coded highlights and notes for the book:\n\n{structured_md}\n\nPlease generate the requested scholarly report.",
                 system_instruction=sys_inst,
                 model=model,
             )
@@ -1115,9 +1669,9 @@ def _build_gemini_chat_context(book_id: str, body: dict):
 
 def _save_gemini_chat_turn(book_id: str, ctx: dict, gem_res: dict) -> dict:
     now_iso = datetime.now(timezone.utc).isoformat()
-    ts_ms = int(datetime.now().timestamp() * 1000)
-    user_msg_id = f"chat_{ts_ms}_u"
-    asst_msg_id = f"chat_{ts_ms}_a"
+    turn_id = secrets.token_hex(8)
+    user_msg_id = f"chat_{turn_id}_u"
+    asst_msg_id = f"chat_{turn_id}_a"
     used_model = gem_res.get("model") or ctx["model"]
 
     conn = get_db()
@@ -1253,10 +1807,13 @@ def serve_epub_resource(book_id: str, rel_path: str):
     if not res:
         return Response(content="EPUB resource not found", status_code=404)
     raw, ctype = res
+    headers = {"Cache-Control": "private, max-age=86400"}
+    if ctype.startswith("text/html"):
+        headers["Content-Security-Policy"] = "script-src 'none'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
     return Response(
         content=raw,
         media_type=ctype,
-        headers={"Cache-Control": "private, max-age=86400"},
+        headers=headers,
     )
 
 
@@ -1287,8 +1844,8 @@ def serve_index():
     target = STATIC_DIR / "index.html"
     if not target.is_file():
         return Response(content="index.html not found", status_code=404)
-    return Response(
-        content=target.read_bytes(),
+    return FileResponse(
+        path=str(target),
         media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-cache"},
     )
@@ -1302,8 +1859,8 @@ def serve_static(rel_path: str):
     if not target.is_file():
         return Response(content="File not found", status_code=404)
     ctype, _ = mimetypes.guess_type(str(target))
-    return Response(
-        content=target.read_bytes(),
+    return FileResponse(
+        path=str(target),
         media_type=ctype or "text/plain; charset=utf-8",
         headers={"Cache-Control": "no-cache"},
     )

@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import statistics
 import sys
-import tempfile
+import threading
 import urllib.parse
 from collections import Counter
 from datetime import datetime, timezone
@@ -276,27 +275,45 @@ def _is_usable_title(t: str) -> bool:
     return True
 
 
+_CROSSREF_LOCK = threading.Lock()
 _CROSSREF_CLIENT: Optional[httpx.Client] = None
 
 
-def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
-    """Queries CrossRef REST API for authoritative (title, author, publisher) from a DOI."""
+def _get_crossref_client() -> httpx.Client:
     global _CROSSREF_CLIENT
-    clean_doi = doi.rstrip(".,;:) ]")
-    url = f"https://api.crossref.org/works/{urllib.parse.quote(clean_doi, safe='')}"
-    try:
+    with _CROSSREF_LOCK:
         if _CROSSREF_CLIENT is None or _CROSSREF_CLIENT.is_closed:
             _CROSSREF_CLIENT = httpx.Client(
                 timeout=8.0,
                 headers={"User-Agent": "FolioReader/1.0 (mailto:folio@local)"},
                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
             )
-        resp = _CROSSREF_CLIENT.get(url)
+        return _CROSSREF_CLIENT
+
+
+def _map_crossref_type(cr_type: str) -> str:
+    t = (cr_type or "").lower()
+    if t in ("journal-article", "proceedings-article"):
+        return "article"
+    if t in ("book-chapter", "book-section", "book-part"):
+        return "incollection"
+    return "book"
+
+
+def lookup_crossref_doi(doi: str) -> dict:
+    """Queries CrossRef REST API for rich bibliographic metadata from a DOI."""
+    clean_doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.IGNORECASE)
+    clean_doi = clean_doi.rstrip(".,;:) ]")
+    if not clean_doi:
+        return {}
+    url = f"https://api.crossref.org/works/{urllib.parse.quote(clean_doi, safe='')}"
+    try:
+        resp = _get_crossref_client().get(url)
         if resp.status_code != 200:
-            return "", "", ""
+            return {}
         msg = (resp.json() or {}).get("message") or {}
     except Exception:
-        return "", "", ""
+        return {}
 
     titles = msg.get("title") or []
     subtitles = msg.get("subtitle") or []
@@ -309,7 +326,7 @@ def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
     )
 
     authors: List[str] = []
-    for a in (msg.get("author") or msg.get("editor") or [])[:5]:
+    for a in (msg.get("author") or msg.get("editor") or [])[:8]:
         given = (a.get("given") or "").strip()
         family = (a.get("family") or "").strip()
         full = f"{given} {family}".strip() if (given or family) else (a.get("name") or "").strip()
@@ -317,16 +334,46 @@ def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
             authors.append(full)
     author_str = ", ".join(authors)
 
-    container = msg.get("container-title") or []
-    publisher = _clean_line(container[0]) if container else _clean_line(msg.get("publisher") or "")
-    return full_title, author_str, publisher
+    container_list = msg.get("container-title") or []
+    container_title = _clean_line(container_list[0]) if container_list else ""
+    publisher = _clean_line(msg.get("publisher") or "")
+    pub_year = ""
+    for date_key in ("published-print", "published-online", "issued", "created"):
+        parts = ((msg.get(date_key) or {}).get("date-parts") or [[]])[0]
+        if parts and str(parts[0]).isdigit():
+            pub_year = str(parts[0])
+            break
+    isbn_list = msg.get("ISBN") or []
+    isbn = re.sub(r"[^0-9Xx]", "", str(isbn_list[0])) if isbn_list else ""
+    return {
+        "title": full_title,
+        "author": author_str,
+        "publisher": publisher,
+        "pub_year": pub_year,
+        "entry_type": _map_crossref_type(msg.get("type") or ""),
+        "container_title": container_title,
+        "volume": str(msg.get("volume") or "").strip(),
+        "issue": str(msg.get("issue") or "").strip(),
+        "pages": str(msg.get("page") or "").strip(),
+        "place": _clean_line(msg.get("publisher-location") or ""),
+        "doi": clean_doi,
+        "isbn": isbn,
+    }
 
 
-def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str]:
-    """Extracts (title, author, publisher) from Library of Congress CIP / copyright page."""
+def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
+    """Backwards-compatible (title, author, publisher) CrossRef helper."""
+    info = lookup_crossref_doi(doi)
+    return info.get("title", ""), info.get("author", ""), info.get("publisher") or info.get("container_title", "")
+
+
+def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, str, str]:
+    """Extracts (title, author, publisher, pub_year, isbn) from Library of Congress CIP / copyright page."""
     title = ""
     author = ""
     publisher = ""
+    pub_year = ""
+    isbn = ""
     for txt in front_texts:
         flat = _clean_line(txt)
         # "Title: Staple security : bread and wheat in Egypt / Jessica Barnes."
@@ -359,9 +406,19 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str]:
             )
             if m_pub:
                 publisher = _clean_line(m_pub.group(1))
-        if title and author:
+        if not pub_year:
+            m_yr = re.search(r"(?:©|Copyright\s*(?:©)?|First\s+published(?:\s+in)?)\s*((?:19|20)\d{2})\b", flat, flags=re.IGNORECASE)
+            if m_yr:
+                pub_year = m_yr.group(1)
+        if not isbn:
+            m_isbn = re.search(r"ISBN(?:-1[03])?[:\s]+((?:97[89][-\s]?)?\d[-\d\s]{8,14}[\dxX])\b", flat, flags=re.IGNORECASE)
+            if m_isbn:
+                digits = re.sub(r"[^0-9Xx]", "", m_isbn.group(1))
+                if len(digits) in (10, 13):
+                    isbn = digits
+        if title and author and pub_year:
             break
-    return title, author, publisher
+    return title, author, publisher, pub_year, isbn
 
 
 def _extract_title_page_heuristic(doc: fitz.Document, start_idx: int = 0) -> Tuple[str, str]:
@@ -406,19 +463,14 @@ def _extract_title_page_heuristic(doc: fitz.Document, start_idx: int = 0) -> Tup
     return best_title, best_author
 
 
-def extract_pdf_metadata_and_cover(
+def extract_pdf_biblio_and_cover(
     pdf_path: Path,
     fallback_title: str = "",
     fallback_author: str = "",
     allow_crossref: bool = True,
-) -> Tuple[str, str, str, int, Optional[bytes]]:
+) -> Tuple[dict, int, Optional[bytes]]:
     """
-    Extracts authoritative (title, author, publisher, page_count, cover_bytes) from a PDF using:
-      1. Embedded PDF metadata (filtered for junk)
-      2. Library of Congress CIP / copyright page
-      3. DOI lookup via CrossRef API (great for journal articles & Cambridge Core / MUSE)
-      4. Title-page font-size heuristic
-    Also renders a clean cover thumbnail (skipping generic Project MUSE / JSTOR cover sheets).
+    Extracts rich bibliographic metadata dict, page_count, and cover JPEG bytes from a PDF.
     """
     with fitz.open(str(pdf_path)) as doc:
         page_count = len(doc)
@@ -435,35 +487,33 @@ def extract_pdf_metadata_and_cover(
         front_limit = min(page_count, 8)
         front_texts = [(doc[i].get_text("text") or "") for i in range(front_limit)]
 
-        # Detect if page 1 is a Project MUSE / JSTOR / Cambridge download cover sheet
         cover_page_idx = 0
         if page_count >= 2 and _COVER_SHEET_RE.search(front_texts[0][:1000]):
             cover_page_idx = 1
 
-        # 1. Try Library of Congress CIP / copyright page
-        cip_title, cip_author, cip_pub = _extract_loc_cip_metadata(front_texts)
+        cip_title, cip_author, cip_pub, cip_year, cip_isbn = _extract_loc_cip_metadata(front_texts)
 
-        # 2. Try DOI lookup via CrossRef (first 3 pages + PDF metadata)
-        cr_title = cr_author = cr_pub = ""
-        if allow_crossref:
-            doi_match = None
-            for blob in [meta.get("subject") or "", meta.get("keywords") or ""] + front_texts[:3]:
-                m = _DOI_RE.search(blob)
-                if m:
-                    doi_match = m.group(1)
-                    break
-            if doi_match:
-                cr_title, cr_author, cr_pub = _lookup_crossref_doi(doi_match)
+        doi_found = ""
+        cr_info: dict = {}
+        for blob in [meta.get("subject") or "", meta.get("keywords") or ""] + front_texts[:3]:
+            m = _DOI_RE.search(blob)
+            if m:
+                doi_found = m.group(1).rstrip(".,;:) ]")
+                break
+        if allow_crossref and doi_found:
+            cr_info = lookup_crossref_doi(doi_found)
 
-        # 3. Title-page typography heuristic if still missing title/author
+        cr_title = cr_info.get("title", "")
+        cr_author = cr_info.get("author", "")
+        cr_pub = cr_info.get("publisher", "")
+
         tp_title = tp_author = ""
         if not (cr_title or cip_title or _is_usable_title(meta_title)):
             tp_title, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
         elif not (cr_author or cip_author or meta_author):
             _, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
 
-        # Combine in priority order: CrossRef (exact for articles/DOIs) -> CIP (exact for books) -> PDF meta -> Title page -> fallback
-        final_title = (
+        final_title = _clean_line(
             cr_title
             or cip_title
             or (meta_title if _is_usable_title(meta_title) else "")
@@ -471,15 +521,23 @@ def extract_pdf_metadata_and_cover(
             or fallback_title
             or pdf_path.stem
         )
-        final_author = cr_author or cip_author or meta_author or tp_author or fallback_author
-        final_pub = cr_pub or cip_pub or meta_pub
+        final_author = _clean_line(cr_author or cip_author or meta_author or tp_author or fallback_author)
+        final_pub = _clean_line(cr_pub or cip_pub or meta_pub)
+        biblio = {
+            "title": final_title,
+            "author": final_author,
+            "publisher": final_pub,
+            "pub_year": cr_info.get("pub_year") or cip_year or "",
+            "entry_type": cr_info.get("entry_type") or ("article" if page_count <= 60 and cr_info.get("container_title") else ""),
+            "container_title": cr_info.get("container_title") or "",
+            "volume": cr_info.get("volume") or "",
+            "issue": cr_info.get("issue") or "",
+            "pages": cr_info.get("pages") or "",
+            "place": cr_info.get("place") or "",
+            "doi": cr_info.get("doi") or doi_found or "",
+            "isbn": cr_info.get("isbn") or cip_isbn or "",
+        }
 
-        # Clean up stray author/title whitespace
-        final_title = _clean_line(final_title)
-        final_author = _clean_line(final_author)
-        final_pub = _clean_line(final_pub)
-
-        # Render compact cover thumbnail (~10-18 KB)
         cover_bytes: Optional[bytes] = None
         if page_count > 0:
             try:
@@ -490,7 +548,20 @@ def extract_pdf_metadata_and_cover(
             except Exception:
                 cover_bytes = None
 
-    return final_title, final_author, final_pub, page_count, cover_bytes
+    return biblio, page_count, cover_bytes
+
+
+def extract_pdf_metadata_and_cover(
+    pdf_path: Path,
+    fallback_title: str = "",
+    fallback_author: str = "",
+    allow_crossref: bool = True,
+) -> Tuple[str, str, str, int, Optional[bytes]]:
+    """Backwards-compatible wrapper returning (title, author, publisher, page_count, cover_bytes)."""
+    biblio, page_count, cover_bytes = extract_pdf_biblio_and_cover(
+        pdf_path, fallback_title=fallback_title, fallback_author=fallback_author, allow_crossref=allow_crossref
+    )
+    return biblio["title"], biblio["author"], biblio["publisher"], page_count, cover_bytes
 
 
 def render_pdf_cover(pdf_path: Path, max_width: int = 420) -> Optional[bytes]:
@@ -863,9 +934,12 @@ def parse_pdf_file(pdf_path: Path, fallback_title: str = "", fallback_author: st
       2. Printed Table of Contents + automatic folio offset calibration
       3. Visual chapter-opener headings
     """
-    title, author, publisher, _, cover_bytes = extract_pdf_metadata_and_cover(
+    biblio, _, cover_bytes = extract_pdf_biblio_and_cover(
         pdf_path, fallback_title=fallback_title, fallback_author=fallback_author, allow_crossref=True
     )
+    title = biblio["title"]
+    author = biblio["author"]
+    publisher = biblio["publisher"]
 
     with fitz.open(str(pdf_path)) as doc:
         page_count = len(doc)
@@ -1019,6 +1093,15 @@ def parse_pdf_file(pdf_path: Path, fallback_title: str = "", fallback_author: st
         "title": title,
         "author": author,
         "publisher": publisher,
+        "pub_year": biblio.get("pub_year", ""),
+        "entry_type": biblio.get("entry_type", ""),
+        "container_title": biblio.get("container_title", ""),
+        "volume": biblio.get("volume", ""),
+        "issue": biblio.get("issue", ""),
+        "pages": biblio.get("pages", ""),
+        "place": biblio.get("place", ""),
+        "doi": biblio.get("doi", ""),
+        "isbn": biblio.get("isbn", ""),
         "cover_href": "cover.jpg" if cover_bytes else "",
         "opf_dir": "",
         "page_count": page_count,
@@ -1125,34 +1208,35 @@ def compile_local_chapters_with_booktool(
     safe_name = re.sub(r'[\\/:*?"<>|]+', " ", book_name).strip() or "Compiled Book"
     out_path = output_dir / f"{safe_name} - Complete.pdf"
     merged = fitz.open()
-    toc_entries: List[list] = []
-    cur_page = 1
-    for p in pdfs:
-        try:
-            with fitz.open(str(p)) as src:
-                n_pages = len(src)
-                if n_pages == 0:
-                    continue
-                merged.insert_pdf(src)
-                sec_title = re.sub(r"\.pdf$", "", p.name, flags=re.IGNORECASE)
-                sec_title = re.sub(r"^\d+(?:\.\d+)?_pp_[ivxlcdm0-9]+_[ivxlcdm0-9]+_", "", sec_title, flags=re.IGNORECASE)
-                sec_title = sec_title.replace("_", " ").strip()
-                toc_entries.append([1, sec_title, cur_page])
-                cur_page += n_pages
-        except Exception as exc:
-            print(f"Skipping unreadable chapter PDF {p.name}: {exc}", flush=True)
+    try:
+        toc_entries: List[list] = []
+        cur_page = 1
+        for p in pdfs:
+            try:
+                with fitz.open(str(p)) as src:
+                    n_pages = len(src)
+                    if n_pages == 0:
+                        continue
+                    merged.insert_pdf(src)
+                    sec_title = re.sub(r"\.pdf$", "", p.name, flags=re.IGNORECASE)
+                    sec_title = re.sub(r"^\d+(?:\.\d+)?_pp_[ivxlcdm0-9]+_[ivxlcdm0-9]+_", "", sec_title, flags=re.IGNORECASE)
+                    sec_title = sec_title.replace("_", " ").strip()
+                    toc_entries.append([1, sec_title, cur_page])
+                    cur_page += n_pages
+            except Exception as exc:
+                print(f"Skipping unreadable chapter PDF {p.name}: {exc}", flush=True)
 
-    if len(merged) == 0:
+        if len(merged) == 0:
+            raise RuntimeError("Failed to merge any pages from chapter PDFs.")
+
+        if toc_entries:
+            merged.set_toc(toc_entries)
+        merged.set_metadata({"title": safe_name, "creator": "Folio / BookTool"})
+        output_dir.mkdir(parents=True, exist_ok=True)
+        merged.save(str(out_path), deflate=True, garbage=3)
+        total_pages = len(merged)
+    finally:
         merged.close()
-        raise RuntimeError("Failed to merge any pages from chapter PDFs.")
-
-    if toc_entries:
-        merged.set_toc(toc_entries)
-    merged.set_metadata({"title": safe_name, "creator": "Folio / BookTool"})
-    output_dir.mkdir(parents=True, exist_ok=True)
-    merged.save(str(out_path), deflate=True, garbage=3)
-    total_pages = len(merged)
-    merged.close()
 
     return out_path, {
         "engine": "folio_pymupdf",
