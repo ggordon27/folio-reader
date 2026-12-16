@@ -53,7 +53,8 @@ from .pdf_reader import (
     classify_pdf_folder,
     clean_pdf_display_title,
     compile_local_chapters_with_booktool,
-    extract_pdf_metadata_and_cover,
+    extract_pdf_biblio_and_cover,
+    is_junk_pdf_title,
     parse_pdf_file,
 )
 
@@ -659,10 +660,15 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                         if proc.returncode != 0:
                             raise RuntimeError(f"Failed to download PDF from Google Drive: {proc.stderr.strip()}")
 
+                raw_fb_title = book.get("title") or ""
+                if is_junk_pdf_title(raw_fb_title):
+                    fb_title, fb_author_from_name = clean_pdf_display_title(book.get("name") or "")
+                else:
+                    fb_title, fb_author_from_name = raw_fb_title, ""
                 manifest, chapter_plain_texts, cover_bytes = parse_pdf_file(
                     pdf_file,
-                    fallback_title=book.get("title") or book.get("name") or "",
-                    fallback_author=book.get("author") or "",
+                    fallback_title=fb_title,
+                    fallback_author=book.get("author") or fb_author_from_name or "",
                 )
                 has_cov = 0
                 if cover_bytes and save_cover_thumbnail(book_id, cover_bytes, "cover.jpg"):
@@ -1378,8 +1384,8 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
     _db_write_lock = threading.Lock()
     stats = {"done": 0, "ok": 0, "err": 0, "total": 0}
 
-    def _enrich_one(item: Tuple[str, int, str, str, str]):
-        bid, known_size, fmt, cur_title, cur_author = item
+    def _enrich_one(item: Tuple[str, int, str, str, str, str]):
+        bid, known_size, fmt, cur_title, cur_author, cur_name = item
         is_pdf = (fmt or "epub").lower() == "pdf"
         local_epub = BOOKS_DIR / bid / "book.epub"
         local_pdf = BOOKS_DIR / bid / "book.pdf"
@@ -1387,6 +1393,7 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
         tmp_pdf = Path(tempfile.gettempdir()) / f"sync_meta_{bid}.pdf"
         try:
             t_val = a_val = p_val = cover_href = ""
+            biblio: dict = {}
             cover_bytes = None
             page_count = 0
 
@@ -1406,12 +1413,21 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                     return
                 if not pdf_src:
                     return
-                t_val, a_val, p_val, page_count, cover_bytes = extract_pdf_metadata_and_cover(
+                fb_title = cur_title
+                fb_author = cur_author
+                if is_junk_pdf_title(fb_title):
+                    fb_title, name_auth = clean_pdf_display_title(cur_name or "")
+                    if not fb_author and name_auth:
+                        fb_author = name_auth
+                biblio, page_count, cover_bytes = extract_pdf_biblio_and_cover(
                     pdf_src,
-                    fallback_title=cur_title,
-                    fallback_author=cur_author,
+                    fallback_title=fb_title,
+                    fallback_author=fb_author,
                     allow_crossref=True,
                 )
+                t_val = biblio.get("title", "")
+                a_val = biblio.get("author", "")
+                p_val = biblio.get("publisher", "")
                 cover_href = "cover.jpg" if cover_bytes else ""
             else:
                 if local_epub.exists():
@@ -1444,13 +1460,40 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                             SET title = COALESCE(NULLIF(?, ''), title),
                                 author = COALESCE(NULLIF(?, ''), author),
                                 publisher = COALESCE(NULLIF(?, ''), publisher),
+                                pub_year = COALESCE(NULLIF(?, ''), pub_year),
+                                entry_type = COALESCE(NULLIF(?, ''), entry_type),
+                                container_title = COALESCE(NULLIF(?, ''), container_title),
+                                volume = COALESCE(NULLIF(?, ''), volume),
+                                issue = COALESCE(NULLIF(?, ''), issue),
+                                pages = COALESCE(NULLIF(?, ''), pages),
+                                place = COALESCE(NULLIF(?, ''), place),
+                                doi = COALESCE(NULLIF(?, ''), doi),
+                                isbn = COALESCE(NULLIF(?, ''), isbn),
                                 cover_href = COALESCE(NULLIF(?, ''), cover_href),
                                 page_count = CASE WHEN ? > 0 THEN ? ELSE COALESCE(page_count, 0) END,
                                 has_cover = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(has_cover, 0) END,
                                 meta_verified = 1
                             WHERE id = ?
                             """,
-                            (t_val, a_val, p_val, cover_href, page_count, page_count, saved_cover, bid),
+                            (
+                                t_val,
+                                a_val,
+                                p_val,
+                                biblio.get("pub_year", ""),
+                                biblio.get("entry_type", ""),
+                                biblio.get("container_title", ""),
+                                biblio.get("volume", ""),
+                                biblio.get("issue", ""),
+                                biblio.get("pages", ""),
+                                biblio.get("place", ""),
+                                biblio.get("doi", ""),
+                                biblio.get("isbn", ""),
+                                cover_href,
+                                page_count,
+                                page_count,
+                                saved_cover,
+                                bid,
+                            ),
                         )
                 finally:
                     conn_w.close()
@@ -1488,7 +1531,8 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                 rows = conn.execute(
                     f"""
                     SELECT id, COALESCE(size, 0) AS size, COALESCE(format, 'epub') AS format,
-                           COALESCE(title, '') AS title, COALESCE(author, '') AS author
+                           COALESCE(title, '') AS title, COALESCE(author, '') AS author,
+                           COALESCE(name, '') AS name
                     FROM books
                     WHERE COALESCE(meta_verified, 0) = 0
                       {where_fmt}
@@ -1499,7 +1543,7 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                     tuple(params),
                 ).fetchall()
                 book_items = [
-                    (r["id"], int(r["size"] or 0), r["format"], r["title"], r["author"])
+                    (r["id"], int(r["size"] or 0), r["format"], r["title"], r["author"], r["name"])
                     for r in rows
                 ]
             finally:

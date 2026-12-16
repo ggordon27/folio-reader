@@ -1141,6 +1141,7 @@ async function openBook(bookId, opts = {}) {
           startPage,
           highlightPhrase: opts.highlightPhrase || "",
           pageOffset: Number(book.page_offset) || 0,
+          pageLabels: Array.isArray(book.manifest?.page_labels) ? book.manifest.page_labels : null,
         },
         {
           getAnnotations: () => state.annotations,
@@ -1149,11 +1150,11 @@ async function openBook(bookId, opts = {}) {
             const chChanged = chIdx !== state.currentChapterIndex;
             state.currentChapterIndex = chIdx;
             const curCh = chapters[chIdx];
-            const off = Number(state.activeBook?.page_offset) || 0;
-            const printed = off ? pno + off : pno;
-            const pgDisp = off && printed > 0 ? `p. ${printed} (PDF ${pno})` : `p. ${pno}`;
+            const printedLbl = window.FolioPdfViewer?.getPrintedPageLabel?.(pno) || "";
+            const hasDiffPrinted = Boolean(printedLbl && printedLbl !== String(pno));
+            const pgDisp = hasDiffPrinted ? `p. ${printedLbl} (PDF ${pno})` : `p. ${pno}`;
             el.headerChapterTitle.textContent = curCh ? `${curCh.title} · ${pgDisp}` : `Page ${pno}`;
-            el.footerChapterProgress.textContent = `Page ${pno} of ${total}${off && printed > 0 ? ` (Printed p. ${printed})` : ""}${curCh ? ` · ${curCh.title}` : ""}`;
+            el.footerChapterProgress.textContent = `Page ${pno} of ${total}${hasDiffPrinted ? ` (Printed p. ${printedLbl})` : ""}${curCh ? ` · ${curCh.title}` : ""}`;
             el.btnPrevChapter.disabled = chIdx <= 0;
             el.btnNextChapter.disabled = chIdx >= chapters.length - 1;
             const bar = document.getElementById("chapterProgressBar");
@@ -1167,9 +1168,8 @@ async function openBook(bookId, opts = {}) {
             const chIdx = _mapPageToChapterIdx(pageNum);
             state.currentChapterIndex = chIdx;
             state.selectedText = text;
-            const off = Number(state.activeBook?.page_offset) || 0;
-            const printed = pageNum ? pageNum + off : 0;
-            state.selectedPageNumber = off && printed > 0 ? `p. ${printed}` : pageNumber;
+            const printedLbl = pageNum ? window.FolioPdfViewer?.getPrintedPageLabel?.(pageNum) || "" : "";
+            state.selectedPageNumber = printedLbl ? `p. ${printedLbl}` : pageNumber;
             state.selectedPdfPage = pageNum || 0;
             state.selectedOccurrenceIndex = occurrenceIndex || 0;
             el.selectionPopover?.classList.remove("hidden");

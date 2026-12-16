@@ -396,6 +396,18 @@ def init_db():
                         conn.execute("UPDATE annotations SET pdf_page = ? WHERE id = ?", (pno, ar["id"]))
                 conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('annotations_pdf_page_backfill_v1', '1')")
 
+            # One-time repair: queue PDFs with junk/typesetter titles (e.g. "Typeset.dvi") for metadata re-enrichment
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'pdf_junk_title_repair_v1'").fetchone():
+                from .pdf_reader import is_junk_pdf_title
+
+                pdf_rows = conn.execute(
+                    "SELECT id, COALESCE(title, '') AS title FROM books WHERE COALESCE(format, 'epub') = 'pdf'"
+                ).fetchall()
+                junk_ids = [r["id"] for r in pdf_rows if is_junk_pdf_title(r["title"])]
+                if junk_ids:
+                    conn.executemany("UPDATE books SET meta_verified = 0 WHERE id = ?", [(bid,) for bid in junk_ids])
+                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('pdf_junk_title_repair_v1', '1')")
+
             # Secondary indexes
             conn.executescript(
                 """

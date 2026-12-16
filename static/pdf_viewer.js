@@ -16,6 +16,7 @@
     loadingTask: null,
     pageCount: 0,
     pageOffset: 0,
+    pageLabels: null,
     scale: 1.25,
     fitWidth: true,
     currentPage: 1,
@@ -34,11 +35,27 @@
     timers: { scroll: null, wheel: null, sel: null, resize: null },
   };
 
-  function formatPrintedPageLabel(pdfPageNum) {
+  function getPrintedPageLabel(pdfPageNum) {
+    const pno = Number(pdfPageNum) || 0;
+    if (pno <= 0) return "";
     const off = Number(pdfState.pageOffset) || 0;
-    if (!off) return `p. ${pdfPageNum}`;
-    const printed = pdfPageNum + off;
-    return printed > 0 ? `p. ${printed} (PDF ${pdfPageNum})` : `PDF ${pdfPageNum}`;
+    if (off) {
+      const printed = pno + off;
+      return printed > 0 ? String(printed) : "";
+    }
+    if (Array.isArray(pdfState.pageLabels) && pno <= pdfState.pageLabels.length) {
+      return String(pdfState.pageLabels[pno - 1] || "").trim();
+    }
+    return "";
+  }
+
+  function formatPrintedPageLabel(pdfPageNum) {
+    const lbl = getPrintedPageLabel(pdfPageNum);
+    if (lbl) {
+      return lbl === String(pdfPageNum) ? `p. ${pdfPageNum}` : `p. ${lbl} (PDF ${pdfPageNum})`;
+    }
+    const hasCustom = Boolean(Number(pdfState.pageOffset) || (Array.isArray(pdfState.pageLabels) && pdfState.pageLabels.length));
+    return hasCustom ? `PDF ${pdfPageNum}` : `p. ${pdfPageNum}`;
   }
 
   function _els() {
@@ -119,6 +136,11 @@
     if (zoomLabel) zoomLabel.textContent = `${Math.round(pdfState.scale * 100)}%`;
     if (btnPrev) btnPrev.disabled = pdfState.currentPage <= 1;
     if (btnNext) btnNext.disabled = pdfState.currentPage >= pdfState.pageCount;
+    const btnOffset = document.getElementById("btnPdfPageOffset");
+    if (btnOffset) {
+      const lbl = getPrintedPageLabel(pdfState.currentPage);
+      btnOffset.textContent = lbl && lbl !== String(pdfState.currentPage) ? `№ p. ${lbl}` : "№ Printed Page";
+    }
   }
 
   function _cancelAllRenderTasks() {
@@ -206,6 +228,7 @@
     pdfState.bookId = "";
     pdfState.pageCount = 0;
     pdfState.pageOffset = 0;
+    pdfState.pageLabels = null;
     pdfState.currentPage = 1;
     pdfState.pendingHighlightPhrase = "";
     pdfState.pendingHighlightPage = 0;
@@ -231,7 +254,7 @@
       slot.dataset.pageNumber = String(p);
       slot.style.width = `${estW}px`;
       slot.style.minHeight = `${estH}px`;
-      slot.innerHTML = `<div class="pdf-page-badge">p. ${p}</div>`;
+      slot.innerHTML = `<div class="pdf-page-badge">${formatPrintedPageLabel(p)}</div>`;
       frag.appendChild(slot);
     }
     wrap.innerHTML = "";
@@ -753,6 +776,7 @@
     const openGen = pdfState.renderGen;
     pdfState.bookId = bookId;
     pdfState.pageOffset = Number(opts.pageOffset) || 0;
+    pdfState.pageLabels = Array.isArray(opts.pageLabels) && opts.pageLabels.length ? opts.pageLabels : null;
     pdfState.callbacks = callbacks || {};
 
     if (typeof window.pdfjsLib === "undefined") {
@@ -802,6 +826,10 @@
         const badge = slot.querySelector(".pdf-page-badge");
         if (badge && pno > 0) badge.textContent = formatPrintedPageLabel(pno);
       });
+    }
+    _updateToolbar();
+    if (typeof pdfState.callbacks.onPageChange === "function" && pdfState.pageCount > 0) {
+      pdfState.callbacks.onPageChange(pdfState.currentPage, pdfState.pageCount);
     }
   }
 
@@ -975,6 +1003,7 @@
     refreshHighlights,
     setPageOffset,
     getPageOffset: () => pdfState.pageOffset,
+    getPrintedPageLabel,
     getCurrentPage: () => pdfState.currentPage,
     getPageCount: () => pdfState.pageCount,
     getScrollPercent,

@@ -1,10 +1,10 @@
-const SHELL_CACHE = "folio-shell-v7";
+const SHELL_CACHE = "folio-shell-v8";
 const EPUB_CACHE = "folio-epub-v2";
 const SHELL_ASSETS = [
   "/",
-  "/styles.css?v=14",
-  "/pdf_viewer.js?v=14",
-  "/app.js?v=14",
+  "/styles.css?v=15",
+  "/pdf_viewer.js?v=15",
+  "/app.js?v=15",
   "/vendor/pdf.min.js",
   "/vendor/pdf.worker.min.js",
   "/vendor/pdf_viewer.min.css",

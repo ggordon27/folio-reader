@@ -257,7 +257,11 @@ def clean_pdf_display_title(filename: str, folder_name: str = "") -> Tuple[str, 
 
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)")
 _JUNK_PDF_TITLE_RE = re.compile(
-    r"^(?:microsoft\s+word|untitled|adobe|cambridge\s+core|project\s+muse|jstor|doi:|http|p\d+|ch\d+|full\s+text|index)",
+    r"^(?:microsoft\s+word|untitled|adobe|cambridge\s+core|project\s+muse|jstor|doi:|http|p\d+|ch\d+|full\s+text|index|typeset\b|quarkxpress|indesign|framemaker|acrobat|dvips|latex\b)",
+    re.IGNORECASE,
+)
+_JUNK_FILE_EXT_RE = re.compile(
+    r"\.(?:pdf|dvi|ps|eps|tex|doc|docx|indd|qxd|qxp|fm|rtf|txt|html?|xml|pm6|p65|ai|pages|odt)$",
     re.IGNORECASE,
 )
 _COVER_SHEET_RE = re.compile(
@@ -270,9 +274,17 @@ def _is_usable_title(t: str) -> bool:
     s = _clean_line(t)
     if len(s) < 3 or len(s) > 260:
         return False
-    if s.lower().endswith(".pdf") or _JUNK_PDF_TITLE_RE.match(s):
+    if _JUNK_FILE_EXT_RE.search(s) or _JUNK_PDF_TITLE_RE.match(s):
         return False
     return True
+
+
+def is_junk_pdf_title(t: str) -> bool:
+    """Returns True if a stored PDF title looks like an auto-generated junk/typesetter filename."""
+    s = _clean_line(t)
+    if not s:
+        return True
+    return not _is_usable_title(s)
 
 
 _CROSSREF_LOCK = threading.Lock()
@@ -367,16 +379,17 @@ def _lookup_crossref_doi(doi: str) -> Tuple[str, str, str]:
     return info.get("title", ""), info.get("author", ""), info.get("publisher") or info.get("container_title", "")
 
 
-def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, str, str]:
-    """Extracts (title, author, publisher, pub_year, isbn) from Library of Congress CIP / copyright page."""
+def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, str, str, str]:
+    """Extracts (title, author, publisher, pub_year, isbn, place) from Library of Congress CIP / copyright page."""
     title = ""
     author = ""
     publisher = ""
     pub_year = ""
     isbn = ""
+    place = ""
     for txt in front_texts:
         flat = _clean_line(txt)
-        # "Title: Staple security : bread and wheat in Egypt / Jessica Barnes."
+        # 1. Modern RDA CIP: "Title: Staple security : bread and wheat in Egypt / Jessica Barnes."
         m_loc = re.search(
             r"Title:\s*(.+?)\.\s+(?:Other\s+titles|Description|Identifiers|Subjects|Classification|LC\s+record):",
             flat,
@@ -392,6 +405,47 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
             if a_part and len(a_part) <= 120:
                 author = a_part
 
+        # 2. Classic pre-RDA CIP:
+        #    Library of Congress Cataloging-in-Publication Data
+        #    Thomas, Peter D.
+        #    The Gramscian moment : philosophy, hegemony, and Marxism / by Peter D. Thomas.
+        #    p. cm. – ...
+        if not title and re.search(r"Cataloging-in-Publication\s+Data", txt, re.IGNORECASE):
+            raw_lines = [_clean_line(l) for l in txt.splitlines() if l.strip()]
+            cip_idx = next(
+                (i for i, l in enumerate(raw_lines) if re.search(r"Cataloging-in-Publication\s+Data", l, re.IGNORECASE)),
+                -1,
+            )
+            if cip_idx >= 0:
+                cip_body: List[str] = []
+                for l in raw_lines[cip_idx + 1 : cip_idx + 10]:
+                    if re.match(r"^(?:p\.\s*cm\.|pages\s+cm|Includes\s+bibliographical|ISBN\b|1\.\s)", l, re.IGNORECASE):
+                        break
+                    cip_body.append(l)
+                if cip_body:
+                    # First line is often "Last, First M., 1973-"
+                    start_t_idx = 0
+                    m_auth_line = re.match(
+                        r"^([A-Z][A-Za-z'\-\s]+),\s*([A-Z][A-Za-z'\-.\s]+?)(?:,\s*(?:18|19|20)\d{2}[-–]?\d*|\.)?$",
+                        cip_body[0],
+                    )
+                    if m_auth_line and "/" not in cip_body[0] and len(cip_body) >= 2:
+                        if not author:
+                            author = _clean_line(f"{m_auth_line.group(2)} {m_auth_line.group(1)}").strip(" ,.;")
+                        start_t_idx = 1
+                    title_blob = _clean_line(" ".join(cip_body[start_t_idx:]))
+                    if "/" in title_blob:
+                        t_part, a_part = title_blob.rsplit("/", 1)
+                        t_part = re.sub(r"\s*:\s*", ": ", t_part.strip()).rstrip(" .")
+                        a_part = re.sub(r"^(?:by|edited\s+by)\s+", "", a_part.strip(), flags=re.IGNORECASE).strip(" ,.;")
+                        if _is_usable_title(t_part):
+                            title = _format_toc_title(t_part) if t_part.isupper() else t_part
+                        if a_part and len(a_part) <= 120:
+                            author = a_part
+                    elif _is_usable_title(title_blob.rstrip(" .")):
+                        t_part = re.sub(r"\s*:\s*", ": ", title_blob.rstrip(" ."))
+                        title = _format_toc_title(t_part) if t_part.isupper() else t_part
+
         if not author:
             m_names = re.search(r"Names:\s*([A-Z][^,.;]+,\s*[A-Z][^,.;]+?)(?:,\s*(?:19|20)\d{2}|,\s*author|,\s*editor|\.)", flat)
             if m_names:
@@ -401,11 +455,20 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
 
         if not publisher:
             m_pub = re.search(
-                r"(?:Published\s+by|©\s*(?:19|20)\d{2}\s+(?:by\s+)?)\s*([A-Z][A-Za-z0-9&'\s\-]{3,70}?(?:Press|Books|Publishing|Publishers|Routledge|Verso|Palgrave|Springer|Brill|De\s+Gruyter|Sage|Wiley|Polity|Pluto|Haymarket|Zed))",
+                r"(?:Published\s+by|(?:Copyright\s+)?(?:©\s*)?(?:19|20)\d{2}\s+(?:by\s+)?)\s*([A-Z][A-Za-z0-9&'\s\-]{2,70}?(?:Press|Books|Publishing|Publishers|Routledge|Verso|Palgrave|Springer|Brill(?:\s+NV)?|De\s+Gruyter|Sage|Wiley|Polity|Pluto|Haymarket|Zed))",
                 flat,
             )
             if m_pub:
                 publisher = _clean_line(m_pub.group(1))
+                # Normalize "Koninklijke Brill NV" -> "Brill"
+                if re.search(r"\bKoninklijke\s+Brill\b", publisher, re.IGNORECASE):
+                    publisher = "Brill"
+                # Check for city immediately following publisher (e.g. ", Leiden, The Netherlands")
+                if not place:
+                    after = flat[m_pub.end() : m_pub.end() + 50]
+                    m_pl = re.match(r"^\s*,\s*([A-Z][A-Za-z\s\-]{2,30}?)(?:,|\.|;|\s*$)", after)
+                    if m_pl and not re.search(r"\b(?:all\s+rights|inc|ltd|llc|corp)\b", m_pl.group(1), re.I):
+                        place = _clean_line(m_pl.group(1))
         if not pub_year:
             m_yr = re.search(r"(?:©|Copyright\s*(?:©)?|First\s+published(?:\s+in)?)\s*((?:19|20)\d{2})\b", flat, flags=re.IGNORECASE)
             if m_yr:
@@ -416,9 +479,9 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
                 digits = re.sub(r"[^0-9Xx]", "", m_isbn.group(1))
                 if len(digits) in (10, 13):
                     isbn = digits
-        if title and author and pub_year:
+        if title and author and pub_year and publisher:
             break
-    return title, author, publisher, pub_year, isbn
+    return title, author, publisher, pub_year, isbn, place
 
 
 def _extract_title_page_heuristic(doc: fitz.Document, start_idx: int = 0) -> Tuple[str, str]:
@@ -491,7 +554,7 @@ def extract_pdf_biblio_and_cover(
         if page_count >= 2 and _COVER_SHEET_RE.search(front_texts[0][:1000]):
             cover_page_idx = 1
 
-        cip_title, cip_author, cip_pub, cip_year, cip_isbn = _extract_loc_cip_metadata(front_texts)
+        cip_title, cip_author, cip_pub, cip_year, cip_isbn, cip_place = _extract_loc_cip_metadata(front_texts)
 
         doi_found = ""
         cr_info: dict = {}
@@ -510,15 +573,22 @@ def extract_pdf_biblio_and_cover(
         tp_title = tp_author = ""
         if not (cr_title or cip_title or _is_usable_title(meta_title)):
             tp_title, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
-        elif not (cr_author or cip_author or meta_author):
-            _, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
+        else:
+            if cip_title and not cr_title:
+                # Prefer title-page capitalization for the main title prefix if it matches CIP case-insensitively
+                tp_title, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
+                if tp_title and cip_title.lower().startswith(tp_title.lower()):
+                    cip_title = tp_title + cip_title[len(tp_title) :]
+            elif not (cr_author or cip_author or meta_author):
+                _, tp_author = _extract_title_page_heuristic(doc, start_idx=cover_page_idx)
 
+        safe_fallback_title = fallback_title if _is_usable_title(fallback_title) else ""
         final_title = _clean_line(
             cr_title
             or cip_title
             or (meta_title if _is_usable_title(meta_title) else "")
             or tp_title
-            or fallback_title
+            or safe_fallback_title
             or pdf_path.stem
         )
         final_author = _clean_line(cr_author or cip_author or meta_author or tp_author or fallback_author)
@@ -533,7 +603,7 @@ def extract_pdf_biblio_and_cover(
             "volume": cr_info.get("volume") or "",
             "issue": cr_info.get("issue") or "",
             "pages": cr_info.get("pages") or "",
-            "place": cr_info.get("place") or "",
+            "place": cr_info.get("place") or cip_place or "",
             "doi": cr_info.get("doi") or doi_found or "",
             "isbn": cr_info.get("isbn") or cip_isbn or "",
         }
@@ -582,7 +652,7 @@ def render_pdf_cover(pdf_path: Path, max_width: int = 420) -> Optional[bytes]:
         return None
 
 
-PDF_TOC_VERSION = 2
+PDF_TOC_VERSION = 3
 
 _ROMAN_MAP = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 
@@ -601,6 +671,198 @@ def _roman_to_int(s: str) -> Optional[int]:
             total += val
             prev = val
     return total if 1 <= total <= 200 else None
+
+
+def _int_to_roman(n: int) -> str:
+    if n < 1 or n > 200:
+        return ""
+    vals = [(100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")]
+    out: List[str] = []
+    for v, sym in vals:
+        while n >= v:
+            out.append(sym)
+            n -= v
+    return "".join(out)
+
+
+def _extract_page_folio_candidates(page: fitz.Page, max_arabic: int) -> Tuple[List[int], List[int]]:
+    """Extracts candidate printed Arabic and Roman page numbers from a page's header/footer bands."""
+    h = page.rect.height
+    arabic_cands: List[int] = []
+    roman_cands: List[int] = []
+    for b in page.get_text("dict").get("blocks", []):
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            _, y0, _, y1 = ln["bbox"]
+            in_top = y1 < h * 0.14
+            in_bot = y0 > h * 0.86
+            if not (in_top or in_bot):
+                continue
+            txt = _clean_line("".join(s.get("text", "") for s in ln.get("spans", [])))
+            if not txt or len(txt) > 110:
+                continue
+            # Standalone Arabic or Roman folio (header or footer)
+            m = re.match(r"^(\d{1,4})$", txt)
+            if m:
+                v = int(m.group(1))
+                if 1 <= v <= max_arabic:
+                    arabic_cands.append(v)
+                continue
+            m = re.match(r"^([ivxlcdm]{1,6})$", txt, re.IGNORECASE)
+            if m:
+                rv = _roman_to_int(m.group(1))
+                if rv and 1 <= rv <= 80:
+                    roman_cands.append(rv)
+                continue
+            # Running header with page number at start or end (top band only, avoiding footnotes at bottom)
+            if in_top:
+                m = (
+                    re.match(r"^(\d{1,4})\s*(?:[•·|–—-]|\s)\s*\S", txt)
+                    or re.search(r"\S\s*(?:[•·|–—-]|\s)\s*(\d{1,4})$", txt)
+                )
+                if m:
+                    v = int(m.group(1))
+                    if 1 <= v <= max_arabic:
+                        arabic_cands.append(v)
+                    continue
+                m = (
+                    re.match(r"^([ivxlcdm]{1,6})\s*[•·|–—-]\s*\S", txt, re.IGNORECASE)
+                    or re.search(r"\S\s*[•·|–—-]\s*([ivxlcdm]{1,6})$", txt, re.IGNORECASE)
+                )
+                if m:
+                    rv = _roman_to_int(m.group(1))
+                    if rv and 1 <= rv <= 80:
+                        roman_cands.append(rv)
+    return arabic_cands, roman_cands
+
+
+def extract_pdf_page_labels(doc: fitz.Document) -> List[str]:
+    """
+    Detects per-page printed page labels (Arabic body + Roman front matter) across the entire PDF.
+    Handles variable offsets caused by stripped blank verso pages (common in Brill/academic PDFs)
+    as well as journal articles starting on arbitrary page numbers (e.g. pp. 412-435).
+    Returns a 0-indexed list of length len(doc), or [] if no reliable printed pagination is found.
+    """
+    n = len(doc)
+    if n < 3:
+        return []
+
+    max_arabic = max(n + 150, 2500)
+    raw_ar: Dict[int, List[int]] = {}
+    raw_ro: Dict[int, List[int]] = {}
+    for i in range(n):
+        ar, ro = _extract_page_folio_candidates(doc[i], max_arabic)
+        if ar:
+            raw_ar[i + 1] = ar
+        if ro and i < 65:
+            raw_ro[i + 1] = ro
+
+    # Verify Arabic anchors via local offset consensus (printed[p+dp] - printed[p] == dp)
+    verified_ar: Dict[int, int] = {}
+    for pno, cands in sorted(raw_ar.items()):
+        for v in cands:
+            off = pno - v
+            if not (-2500 <= off <= 120):
+                continue
+            support = 0
+            for dp in range(-4, 5):
+                if dp == 0:
+                    continue
+                nb = pno + dp
+                if nb in raw_ar and (nb - off) in raw_ar[nb]:
+                    support += 1
+            if support >= 1:
+                verified_ar[pno] = v
+                break
+
+    # Keep only monotonically increasing Arabic anchors (filters any rare spurious match)
+    anchors: List[Tuple[int, int]] = []
+    if verified_ar:
+        # Filter outliers whose offset is wildly far from the document's dominant offset range
+        all_offs = [pno - v for pno, v in verified_ar.items()]
+        med_off = int(statistics.median(all_offs))
+        filtered = [
+            (pno, v)
+            for pno, v in sorted(verified_ar.items())
+            if abs((pno - v) - med_off) <= 45
+        ]
+        last_v = 0
+        for pno, v in filtered:
+            if v > last_v:
+                anchors.append((pno, v))
+                last_v = v
+
+    min_anchors = 3 if n < 15 else 5
+    if len(anchors) < min_anchors:
+        return []
+
+    verified_ar = dict(anchors)
+
+    # Verify Roman front-matter anchors
+    verified_ro: Dict[int, int] = {}
+    for pno, cands in sorted(raw_ro.items()):
+        for rv in cands:
+            off = pno - rv
+            if not (-5 <= off <= 30):
+                continue
+            support = 0
+            for dp in range(-4, 5):
+                if dp == 0:
+                    continue
+                nb = pno + dp
+                if nb in raw_ro and (nb - off) in raw_ro[nb]:
+                    support += 1
+            if support >= 1:
+                verified_ro[pno] = rv
+                break
+
+    labels: List[str] = [""] * n
+    first_ar_pdf, first_ar_val = anchors[0]
+    if first_ar_val <= 20:
+        body_start_pdf = max(1, first_ar_pdf - (first_ar_val - 1))
+    else:
+        # Journal article starting on an interior journal page (e.g. p. 412)
+        has_cover_sheet = n >= 2 and bool(_COVER_SHEET_RE.search((doc[0].get_text("text") or "")[:1000]))
+        body_start_pdf = 2 if (has_cover_sheet and first_ar_pdf >= 2) else 1
+
+    # Fill Arabic labels from body_start_pdf through end of PDF
+    for pno in range(body_start_pdf, n + 1):
+        if pno in verified_ar:
+            labels[pno - 1] = str(verified_ar[pno])
+        else:
+            # Prefer backward interpolation from the next anchor so chapter openers after a stripped blank verso
+            # get their exact printed page (e.g. p. 41 before p. 42, skipping stripped verso p. 40).
+            nxt = next(((ap, av) for ap, av in anchors if ap > pno), None)
+            prv = next(((ap, av) for ap, av in reversed(anchors) if ap < pno), None)
+            if nxt and (nxt[0] - pno) <= 5:
+                val = nxt[1] - (nxt[0] - pno)
+                if val >= 1 and (not prv or val > prv[1]):
+                    labels[pno - 1] = str(val)
+                elif prv:
+                    labels[pno - 1] = str(prv[1] + (pno - prv[0]))
+            elif prv and (pno - prv[0]) <= 5:
+                labels[pno - 1] = str(prv[1] + (pno - prv[0]))
+
+    # Fill Roman labels for front matter (< body_start_pdf)
+    if verified_ro and body_start_pdf > 1:
+        ro_anchors = sorted((pno, rv) for pno, rv in verified_ro.items() if pno < body_start_pdf)
+        for pno in range(1, body_start_pdf):
+            if pno in verified_ro:
+                labels[pno - 1] = _int_to_roman(verified_ro[pno])
+            elif ro_anchors:
+                nxt = next(((ap, av) for ap, av in ro_anchors if ap > pno), None)
+                prv = next(((ap, av) for ap, av in reversed(ro_anchors) if ap < pno), None)
+                if nxt:
+                    rv = nxt[1] - (nxt[0] - pno)
+                    if rv >= 1:
+                        labels[pno - 1] = _int_to_roman(rv)
+                elif prv:
+                    rv = prv[1] + (pno - prv[0])
+                    if rv >= 1:
+                        labels[pno - 1] = _int_to_roman(rv)
+
+    return labels if any(labels) else []
 
 
 def _clean_line(s: str) -> str:
@@ -702,10 +964,14 @@ def _format_toc_title(raw: str) -> str:
     return t
 
 
-def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str, int]]:
+def _detect_toc_from_printed_contents(
+    doc: fitz.Document, page_labels: Optional[List[str]] = None
+) -> List[Tuple[int, str, int]]:
     """
     Tier 2: Parses a printed Table of Contents in the first ~25 pages and maps
     printed page numbers (arabic & roman) to 1-based PDF page numbers.
+    Uses exact per-page `page_labels` when available (handling stripped blank verso pages),
+    falling back to `_estimate_folio_offsets`.
     Returns list of (level, title, pdf_page_1based).
     """
     page_count = len(doc)
@@ -719,7 +985,7 @@ def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str
         lines = [_clean_line(l) for l in txt.splitlines() if l.strip()]
         if any(re.match(r"^(?:table\s+of\s+)?contents$", l, re.IGNORECASE) for l in lines[:8]):
             toc_pages.append(i)
-            for nxt in range(i + 1, min(i + 5, scan_limit)):
+            for nxt in range(i + 1, min(i + 10, scan_limit)):
                 nxt_lines = [_clean_line(l) for l in (doc[nxt].get_text("text") or "").splitlines() if l.strip()]
                 num_endings = sum(
                     1 for l in nxt_lines if re.search(r"(?:\s|\.{2,})(?:\d{1,4}|[ivxlcdm]{1,6})$", l, re.IGNORECASE)
@@ -733,9 +999,24 @@ def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str
     if not toc_pages:
         return []
 
+    # Build exact printed-label -> 1-based PDF page lookup when page_labels are available
+    label_to_pdf: Dict[str, int] = {}
+    if page_labels:
+        for idx, lbl in enumerate(page_labels):
+            key = (lbl or "").strip().lower()
+            if key and key not in label_to_pdf:
+                label_to_pdf[key] = idx + 1
+
     arabic_off, roman_off = _estimate_folio_offsets(doc)
-    if arabic_off is None:
+    if arabic_off is None and not label_to_pdf:
         return []
+
+    def _map_arabic_to_pdf(printed_pg: int) -> Optional[int]:
+        if str(printed_pg) in label_to_pdf:
+            return label_to_pdf[str(printed_pg)]
+        if arabic_off is not None:
+            return printed_pg + arabic_off
+        return None
 
     # Reconstruct visual lines from text dict (preserving column order on each y-band)
     raw_lines: List[str] = []
@@ -792,8 +1073,8 @@ def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str
             pending_prefix = ""
             for mh in multi_hits:
                 title = _format_toc_title(mh.group(1))
-                pg_pdf = int(mh.group(2)) + arabic_off
-                if toc_end_1based < pg_pdf <= page_count:
+                pg_pdf = _map_arabic_to_pdf(int(mh.group(2)))
+                if pg_pdf is not None and toc_end_1based < pg_pdf <= page_count:
                     entries.append((1, title, pg_pdf))
             continue
 
@@ -803,13 +1084,13 @@ def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str
             raw_title = (f"{pending_prefix} {m_ar.group(1)}" if pending_prefix else m_ar.group(1)).strip()
             pending_prefix = ""
             printed_pg = int(m_ar.group(2))
-            pdf_pg = printed_pg + arabic_off
+            pdf_pg = _map_arabic_to_pdf(printed_pg)
             title = _format_toc_title(raw_title)
             # Format leading chapter number cleanly: "1 Staple Becomings" -> "1. Staple Becomings"
             m_chnum = re.match(r"^(\d{1,2})\s+([A-Za-z].+)$", title)
             if m_chnum:
                 title = f"{m_chnum.group(1)}. {m_chnum.group(2)}"
-            if len(title) >= 3 and toc_end_1based <= pdf_pg <= page_count:
+            if pdf_pg is not None and len(title) >= 3 and toc_end_1based <= pdf_pg <= page_count:
                 entries.append((1, title, pdf_pg))
             continue
 
@@ -821,15 +1102,18 @@ def _detect_toc_from_printed_contents(doc: fitz.Document) -> List[Tuple[int, str
                 raw_title = (f"{pending_prefix} {m_rom.group(1)}" if pending_prefix else m_rom.group(1)).strip()
                 pending_prefix = ""
                 title = _format_toc_title(raw_title)
-                # Use calibrated roman offset, or fall back to matching the title on front pages (1..arabic_off)
+                # Use exact page_labels, calibrated roman offset, or fall back to matching the title on front pages
                 pdf_pg: Optional[int] = None
-                if roman_off is not None:
+                rom_key = m_rom.group(2).strip().lower()
+                if rom_key in label_to_pdf:
+                    pdf_pg = label_to_pdf[rom_key]
+                elif roman_off is not None:
                     cand = rval + roman_off
                     if 1 <= cand <= page_count:
                         pdf_pg = cand
                 else:
                     # Search frontmatter pages (after TOC page, before printed page 1) for this heading
-                    search_end = min(page_count, max(toc_end_1based + 2, arabic_off + 1))
+                    search_end = min(page_count, max(toc_end_1based + 2, (arabic_off or 20) + 1))
                     first_word = re.sub(r"[^a-z]", "", (title.split()[0] if title else "").lower())
                     if len(first_word) >= 4:
                         for fp_idx in range(toc_end_1based, search_end):
@@ -943,6 +1227,7 @@ def parse_pdf_file(pdf_path: Path, fallback_title: str = "", fallback_author: st
 
     with fitz.open(str(pdf_path)) as doc:
         page_count = len(doc)
+        page_labels = extract_pdf_page_labels(doc)
 
         # Tier 1: Embedded PDF bookmarks
         raw_toc = doc.get_toc(simple=True) or []
@@ -953,9 +1238,9 @@ def parse_pdf_file(pdf_path: Path, fallback_title: str = "", fallback_author: st
         ]
         toc_source = "bookmarks"
 
-        # Tier 2: Printed Table of Contents + folio offset
+        # Tier 2: Printed Table of Contents + per-page folio labels
         if len(valid_toc) < 2 and page_count >= 10:
-            printed_toc = _detect_toc_from_printed_contents(doc)
+            printed_toc = _detect_toc_from_printed_contents(doc, page_labels=page_labels)
             if printed_toc:
                 valid_toc = printed_toc
                 toc_source = "printed_toc"
@@ -1105,6 +1390,7 @@ def parse_pdf_file(pdf_path: Path, fallback_title: str = "", fallback_author: st
         "cover_href": "cover.jpg" if cover_bytes else "",
         "opf_dir": "",
         "page_count": page_count,
+        "page_labels": page_labels,
         "chapters": chapters,
         "toc": toc_out,
     }
