@@ -652,7 +652,7 @@ def render_pdf_cover(pdf_path: Path, max_width: int = 420) -> Optional[bytes]:
         return None
 
 
-PDF_TOC_VERSION = 3
+PDF_TOC_VERSION = 4
 
 _ROMAN_MAP = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
 
@@ -866,7 +866,8 @@ def extract_pdf_page_labels(doc: fitz.Document) -> List[str]:
 
 
 def _clean_line(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").replace("\u00a0", " ")).strip()
+    cleaned = re.sub(r"[\u00ad\u200b\u200c\u200d\ufeff]", "", (s or "")).replace("\u00a0", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _estimate_folio_offsets(doc: fitz.Document) -> Tuple[Optional[int], Optional[int]]:
@@ -964,6 +965,61 @@ def _format_toc_title(raw: str) -> str:
     return t
 
 
+def _extract_visual_lines(page: fitz.Page) -> List[Tuple[float, float, str]]:
+    """
+    Reconstructs visual horizontal lines from a PDF page's text dict,
+    grouping spans within ~4.5pt vertically and sorting left-to-right.
+    Returns list of (y0, y1, joined_text).
+    """
+    blocks = page.get_text("dict").get("blocks", [])
+    y_rows: List[Tuple[float, float, float, str]] = []
+    for b in blocks:
+        if b.get("type") != 0:
+            continue
+        for ln in b.get("lines", []):
+            x0, y0, x1, y1 = ln["bbox"]
+            txt = _clean_line("".join(s.get("text", "") for s in ln.get("spans", [])))
+            if txt:
+                y_rows.append((y0, y1, x0, txt))
+    y_rows.sort(key=lambda r: (r[0], r[2]))
+
+    grouped: List[Tuple[float, float, List[Tuple[float, str]]]] = []
+    for y0, y1, x0, txt in y_rows:
+        if not grouped or abs(y0 - grouped[-1][0]) > 4.5:
+            grouped.append((y0, y1, [(x0, txt)]))
+        else:
+            gy0, gy1, items = grouped[-1]
+            items.append((x0, txt))
+            grouped[-1] = (gy0, max(gy1, y1), items)
+
+    out: List[Tuple[float, float, str]] = []
+    for gy0, gy1, items in grouped:
+        items.sort(key=lambda r: r[0])
+        joined = "  ".join(t for _, t in items)
+        out.append((gy0, gy1, joined))
+    return out
+
+
+def _is_contents_heading(line: str) -> bool:
+    clean = _clean_line(line)
+    if not clean:
+        return False
+    if re.match(r"^(?:(?:brief|detailed|full)\s+)?(?:table\s+of\s+)?contents$", clean, re.IGNORECASE):
+        return True
+    # Spaced-out letters: "C O N T E N T S" or "T A B L E  O F  C O N T E N T S"
+    compact = re.sub(r"\s+", "", clean).lower()
+    if compact in ("contents", "tableofcontents") and len(clean) <= 40:
+        return True
+    return False
+
+
+_TOC_NUM_END_RE = re.compile(r"^.+?(?:\s+|\s*\.{2,}\s*)(?:\d{1,4}|[ivxlcdm]{1,6})$", re.IGNORECASE)
+_TOC_KEYWORD_RE = re.compile(
+    r"\b(?:introduction|chapter|acknowledg(?:e)?ments?|preface|foreword|prologue|epilogue|conclusion|notes|endnotes|references|bibliography|works\s+cited|index|appendix)\b",
+    re.IGNORECASE,
+)
+
+
 def _detect_toc_from_printed_contents(
     doc: fitz.Document, page_labels: Optional[List[str]] = None
 ) -> List[Tuple[int, str, int]]:
@@ -979,22 +1035,54 @@ def _detect_toc_from_printed_contents(
         return []
 
     scan_limit = min(page_count, 25)
+    visual_cache: Dict[int, List[Tuple[float, float, str]]] = {}
+
+    def _get_vlines(p_idx: int) -> List[Tuple[float, float, str]]:
+        if p_idx not in visual_cache:
+            visual_cache[p_idx] = _extract_visual_lines(doc[p_idx])
+        return visual_cache[p_idx]
+
+    def _count_num_endings(vlines: List[Tuple[float, float, str]]) -> int:
+        cnt = 0
+        for _, _, txt in vlines:
+            c = _clean_line(txt)
+            if not c or re.match(r"^(?:\d{1,4}|[ivxlcdm]{1,6})$", c, re.IGNORECASE):
+                continue
+            if _TOC_NUM_END_RE.match(c):
+                cnt += 1
+        return cnt
+
     toc_pages: List[int] = []
+    # Pass 1: Look for an explicit "Contents" / "Table of Contents" heading anywhere in visual lines
     for i in range(scan_limit):
-        txt = doc[i].get_text("text") or ""
-        lines = [_clean_line(l) for l in txt.splitlines() if l.strip()]
-        if any(re.match(r"^(?:table\s+of\s+)?contents$", l, re.IGNORECASE) for l in lines[:8]):
+        vlines = _get_vlines(i)
+        if any(_is_contents_heading(txt) for _, _, txt in vlines):
+            own_nums = _count_num_endings(vlines)
+            next_nums = _count_num_endings(_get_vlines(i + 1)) if (i + 1) < scan_limit else 0
+            if own_nums < 2 and next_nums < 3:
+                continue
             toc_pages.append(i)
             for nxt in range(i + 1, min(i + 10, scan_limit)):
-                nxt_lines = [_clean_line(l) for l in (doc[nxt].get_text("text") or "").splitlines() if l.strip()]
-                num_endings = sum(
-                    1 for l in nxt_lines if re.search(r"(?:\s|\.{2,})(?:\d{1,4}|[ivxlcdm]{1,6})$", l, re.IGNORECASE)
-                )
-                if num_endings >= 3:
+                if _count_num_endings(_get_vlines(nxt)) >= 3:
                     toc_pages.append(nxt)
                 else:
                     break
             break
+
+    # Pass 2: Fallback for TOC pages whose heading is a graphic or omitted
+    if not toc_pages:
+        for i in range(min(page_count, 20)):
+            vlines = _get_vlines(i)
+            if _count_num_endings(vlines) >= 5:
+                joined_blob = " ".join(txt for _, _, txt in vlines)
+                if len(set(m.lower() for m in _TOC_KEYWORD_RE.findall(joined_blob))) >= 2:
+                    toc_pages.append(i)
+                    for nxt in range(i + 1, min(i + 10, scan_limit)):
+                        if _count_num_endings(_get_vlines(nxt)) >= 3:
+                            toc_pages.append(nxt)
+                        else:
+                            break
+                    break
 
     if not toc_pages:
         return []
@@ -1018,55 +1106,34 @@ def _detect_toc_from_printed_contents(
             return printed_pg + arabic_off
         return None
 
-    # Reconstruct visual lines from text dict (preserving column order on each y-band)
-    raw_lines: List[str] = []
+    # Collect visual rows with vertical geometry across all TOC pages
+    raw_rows: List[Tuple[int, float, float, str]] = []
     for p_idx in toc_pages:
-        blocks = doc[p_idx].get_text("dict").get("blocks", [])
-        y_rows: List[Tuple[float, float, str]] = []
-        for b in blocks:
-            if b.get("type") != 0:
+        for y0, y1, joined in _get_vlines(p_idx):
+            clean = _clean_line(joined)
+            if not clean or _is_contents_heading(clean):
                 continue
-            for ln in b.get("lines", []):
-                x0, y0, x1, y1 = ln["bbox"]
-                txt = _clean_line("".join(s.get("text", "") for s in ln.get("spans", [])))
-                if txt:
-                    y_rows.append((y0, x0, txt))
-        y_rows.sort(key=lambda r: (round(r[0] / 4.0), r[1]))
-
-        # Group spans on the same visual horizontal line (within ~4pt)
-        grouped: List[List[Tuple[float, str]]] = []
-        last_y: Optional[float] = None
-        for y0, x0, txt in y_rows:
-            if last_y is None or abs(y0 - last_y) > 4.5:
-                grouped.append([(x0, txt)])
-                last_y = y0
-            else:
-                grouped[-1].append((x0, txt))
-
-        for row in grouped:
-            row.sort(key=lambda r: r[0])
-            # Join with double-space when there's a noticeable x-gap so multi-entry lines stay splittable
-            joined = "  ".join(t for _, t in row)
-            raw_lines.append(joined)
+            # Skip standalone page numbers (folio of the TOC page itself)
+            if re.match(r"^(?:\d{1,4}|[ivxlcdm]{1,6})$", clean, re.IGNORECASE):
+                continue
+            raw_rows.append((p_idx, y0, y1, clean))
 
     # Parse entries (including multi-entry lines like "Notes 239  References 271  Index 289")
     multi_back_re = re.compile(
         r"\b(Notes|Endnotes|References|Bibliography|Works Cited|Index|Glossary|Appendix(?:\s+[A-Z0-9]+)?|Acknowledgments?|Preface|Conclusion|Epilogue)\s+(\d{1,4})\b",
         re.IGNORECASE,
     )
+    new_item_start_re = re.compile(
+        r"^(?:\d{1,2}\s+\S|chapter\s+|part\s+|(?:notes|endnotes|references|bibliography|works\s+cited|index|glossary|appendix|conclusion|epilogue|afterword)\b)",
+        re.IGNORECASE,
+    )
 
     entries: List[Tuple[int, str, int]] = []
     pending_prefix = ""
+    last_entry_row_idx = -10
     toc_end_1based = toc_pages[-1] + 1
 
-    for line in raw_lines:
-        clean = _clean_line(line)
-        if not clean or re.match(r"^(?:table\s+of\s+)?contents$", clean, re.IGNORECASE):
-            continue
-        # Skip standalone page numbers (folio of the TOC page itself)
-        if re.match(r"^(?:\d{1,4}|[ivxlcdm]{1,6})$", clean, re.IGNORECASE):
-            continue
-
+    for row_idx, (p_idx, y0, y1, clean) in enumerate(raw_rows):
         # Check multi-entry backmatter line (e.g. "Notes 239  References 271  Index 289")
         multi_hits = list(multi_back_re.finditer(clean))
         if len(multi_hits) >= 2:
@@ -1076,6 +1143,7 @@ def _detect_toc_from_printed_contents(
                 pg_pdf = _map_arabic_to_pdf(int(mh.group(2)))
                 if pg_pdf is not None and toc_end_1based < pg_pdf <= page_count:
                     entries.append((1, title, pg_pdf))
+                    last_entry_row_idx = row_idx
             continue
 
         # Standard line ending in arabic page number: "1  STAPLE BECOMINGS  39"
@@ -1092,6 +1160,7 @@ def _detect_toc_from_printed_contents(
                 title = f"{m_chnum.group(1)}. {m_chnum.group(2)}"
             if pdf_pg is not None and len(title) >= 3 and toc_end_1based <= pdf_pg <= page_count:
                 entries.append((1, title, pdf_pg))
+                last_entry_row_idx = row_idx
             continue
 
         # Frontmatter line ending in roman numeral: "Preface ix", "Acknowledgments xvii"
@@ -1125,10 +1194,35 @@ def _detect_toc_from_printed_contents(
                                 break
                 if pdf_pg is not None and len(title) >= 3:
                     entries.append((1, title, pdf_pg))
+                    last_entry_row_idx = row_idx
+                continue
+
+        # Check whether an unnumbered line is a subtitle directly underneath the previous entry
+        # (e.g. "Introduction  1" followed tightly by "On the Move", then a larger gap before "1  Chapter...  35")
+        is_part_header = bool(re.match(r"^part\s+(?:[ivx\d]+|one|two|three|four|five)\b", clean, re.IGNORECASE))
+        if (
+            entries
+            and not pending_prefix
+            and not is_part_header
+            and row_idx == last_entry_row_idx + 1
+            and raw_rows[last_entry_row_idx][0] == p_idx
+            and len(clean) <= 80
+            and not re.match(r"^(?:chapter\s+\d+|\d{1,2})$", clean, re.IGNORECASE)
+        ):
+            prev_y1 = raw_rows[last_entry_row_idx][2]
+            gap_prev = max(0.0, y0 - prev_y1)
+            next_row = raw_rows[row_idx + 1] if (row_idx + 1) < len(raw_rows) and raw_rows[row_idx + 1][0] == p_idx else None
+            gap_next = max(0.0, next_row[1] - y1) if next_row else 999.0
+            next_is_new = bool(next_row and new_item_start_re.match(next_row[3]))
+            if gap_prev <= 14.0 and (gap_prev < gap_next * 0.78 or next_is_new):
+                lvl, prev_title, prev_pg = entries[-1]
+                sub = _format_toc_title(clean)
+                if sub and sub.lower() not in prev_title.lower():
+                    entries[-1] = (lvl, f"{prev_title}: {sub}", prev_pg)
                 continue
 
         # Otherwise might be a wrapped title or "Chapter 1" line preceding the next line
-        if len(clean) <= 90 and not re.match(r"^(?:part\s+[ivx\d]+)$", clean, re.IGNORECASE):
+        if len(clean) <= 90 and not is_part_header:
             pending_prefix = f"{pending_prefix} {clean}".strip() if pending_prefix else clean
         else:
             pending_prefix = ""
