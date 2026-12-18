@@ -343,6 +343,8 @@ def init_db():
                 conn.execute("ALTER TABLE annotations ADD COLUMN pdf_page INTEGER DEFAULT 0")
             if "tags" not in ann_cols:
                 conn.execute("ALTER TABLE annotations ADD COLUMN tags TEXT DEFAULT '[]'")
+            if "deleted_at" not in ann_cols:
+                conn.execute("ALTER TABLE annotations ADD COLUMN deleted_at TEXT DEFAULT ''")
 
             # Phase 4: Persistent Research Projects / Dossiers & Comparative Memos
             conn.executescript(
@@ -464,7 +466,7 @@ def init_db():
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'annotations_fts_backfill_v1'").fetchone():
                 conn.execute("DELETE FROM annotations_fts")
                 ann_rows = conn.execute(
-                    "SELECT id, book_id, selected_text, note, gemini_response FROM annotations"
+                    "SELECT id, book_id, selected_text, note, gemini_response FROM annotations WHERE COALESCE(deleted_at, '') = ''"
                 ).fetchall()
                 conn.executemany(
                     "INSERT INTO annotations_fts (ann_id, book_id, selected_text, note, gemini_response) VALUES (?, ?, ?, ?, ?)",

@@ -9,11 +9,11 @@ import re
 import sqlite3
 import sys
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
-import server
+from folio.config import DB_PATH as _FOLIO_DB_PATH
 
-DB_PATH = str(BASE_DIR / "data" / "reader.db")
+DB_PATH = str(_FOLIO_DB_PATH)
 
 SMALL_WORDS = {
     "a", "an", "and", "as", "at", "but", "by", "for", "from", "in", "into",

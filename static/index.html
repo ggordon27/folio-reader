@@ -4,12 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#8c4a27" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <title>Folio — Google Drive EPUB & PDF Reader & Gemini Companion</title>
   <link rel="stylesheet" href="/vendor/pdf_viewer.min.css" />
-  <link rel="stylesheet" href="/styles.css?v=16" />
+  <link rel="stylesheet" href="/styles.css?v=17" />
 </head>
 <body>
   <!-- TOP HEADER BAR -->
@@ -101,6 +103,9 @@
             <button id="btnSyncDrive" class="menu-item-btn" title="Save highlights &amp; notes to Google Drive alongside the EPUB">
               ☁️ <span id="syncDriveLabel">Sync to Drive</span>
             </button>
+            <button id="btnPinOffline" class="menu-item-btn" title="Cache this book locally so it opens and accepts highlights completely offline">
+              📌 <span id="pinOfflineLabel">Pin for Offline</span>
+            </button>
             <button id="btnExportMd" class="menu-item-btn" title="Download Markdown Notes">
               📝 Download Markdown (.md)
             </button>
@@ -134,6 +139,11 @@
         <button data-theme-val="sepia" class="theme-dot theme-dot-sepia active" title="Warm Sepia"></button>
         <button data-theme-val="dark" class="theme-dot theme-dot-dark" title="Night Dark"></button>
       </div>
+
+      <!-- Offline / Pending Outbox Pill -->
+      <button id="offlineStatusPill" class="btn btn-ghost btn-sm hidden" title="Offline status &amp; pending sync queue" style="font-size:12px;">
+        ✈️ Offline
+      </button>
 
       <!-- Research Workbench & Compare -->
       <button id="btnOpenWorkbench" class="btn btn-ghost btn-sm" title="Concept Ledger &amp; Research Projects Workbench">
@@ -483,7 +493,7 @@
         <div class="chat-input-area">
           <textarea id="chatInput" rows="2" placeholder="Ask Gemini about this chapter, passage, or entire book... (Enter to send)"></textarea>
           <div class="chat-input-footer">
-            <span id="chatModelBadge" class="model-badge">gemini-4-hydrogen</span>
+            <span id="chatModelBadge" class="model-badge">gemini-4-helium</span>
             <button id="btnSendChat" class="btn btn-primary btn-sm">Send</button>
           </div>
         </div>
@@ -604,7 +614,7 @@
   </div>
 
   <!-- MODAL: SETTINGS & GEMINI API CONFIGURATION -->
-  <div id="settingsModal" class="modal-backdrop hidden">
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
         <h2>Settings & Gemini Configuration</h2>
@@ -621,6 +631,7 @@
         <div class="form-group">
           <label for="selectGeminiModel">Gemini Model (Interactions API)</label>
           <select id="selectGeminiModel">
+            <option value="gemini-4-helium">Gemini 4 Helium (Default — fast, capable scholarly reading)</option>
             <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fast, balanced multimodal & reading)</option>
             <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite (Ultra-fast summaries & fallback)</option>
             <option value="gemini-4-neon">Gemini 4 Neon (Frontier intelligence, Paid API tier)</option>
@@ -664,7 +675,7 @@
   </div>
 
   <!-- MODAL: PASSCODE UNLOCK -->
-  <div id="authModal" class="modal-backdrop hidden" style="z-index: 100;">
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" style="z-index: 100;">
     <div class="modal-card" style="max-width: 380px;">
       <div class="modal-header">
         <h2>🔒 Unlock Folio</h2>
@@ -683,7 +694,7 @@
   </div>
 
   <!-- MODAL: KEYBOARD SHORTCUTS CHEATSHEET -->
-  <div id="shortcutsModal" class="modal-backdrop hidden">
+  <div id="shortcutsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card" style="max-width: 520px;">
       <div class="modal-header">
         <h2>Keyboard Shortcuts</h2>
@@ -706,7 +717,7 @@
   </div>
 
   <!-- MODAL: CROSS-BOOK CONCEPT COMPARISON -->
-  <div id="compareModal" class="modal-backdrop hidden">
+  <div id="compareModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card" style="max-width: 680px;">
       <div class="modal-header">
         <h2>⚖️ Compare Books with Gemini</h2>
@@ -753,7 +764,7 @@
   </div>
 
   <!-- MODAL: COMMAND PALETTE (Cmd/Ctrl+K) -->
-  <div id="cmdPaletteModal" class="modal-backdrop hidden">
+  <div id="cmdPaletteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="cmd-palette-card">
       <div class="cmd-palette-input-row">
         <span class="cmd-palette-icon">⌘</span>
@@ -765,7 +776,7 @@
   </div>
 
   <!-- MODAL: UNCOMPILED CHAPTER-ONLY BOOK FOLDERS (BookTool Integration) -->
-  <div id="uncompiledModal" class="modal-backdrop hidden">
+  <div id="uncompiledModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card" style="max-width: 660px;">
       <div class="modal-header">
         <h2>📦 Uncompiled Chapter-Only Book Folders</h2>
@@ -925,7 +936,8 @@
   <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
   <script src="/vendor/pdf.min.js"></script>
-  <script src="/pdf_viewer.js?v=16"></script>
-  <script src="/app.js?v=16"></script>
+  <script src="/offline.js?v=17"></script>
+  <script src="/pdf_viewer.js?v=17"></script>
+  <script src="/app.js?v=17"></script>
 </body>
 </html>

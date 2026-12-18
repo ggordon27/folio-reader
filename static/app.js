@@ -83,7 +83,7 @@ const state = {
   columnWidth: localStorage.getItem("folio_col_width") || "68ch",
   textAlign: localStorage.getItem("folio_text_align") || "left",
   geminiConfigured: false,
-  geminiModel: "gemini-4-hydrogen",
+  geminiModel: "gemini-4-helium",
 };
 
 // DOM Elements
@@ -387,7 +387,7 @@ async function loadStatus() {
     const res = await fetch("/api/status");
     const data = await res.json();
     state.geminiConfigured = data.gemini_configured;
-    state.geminiModel = data.gemini_model || "gemini-4-hydrogen";
+    state.geminiModel = data.gemini_model || "gemini-4-helium";
     updateStatusUI(data.gemini_key_masked);
     if (el.driveOAuthDot) {
       el.driveOAuthDot.classList.toggle("online", Boolean(data.drive_oauth_connected));
@@ -1075,11 +1075,23 @@ async function openBook(bookId, opts = {}) {
   el.bookLoadingMessage.textContent = "Downloading & unpacking EPUB from Google Drive...";
 
   try {
-    const res = await fetch(`/api/books/${encodeURIComponent(bookId)}`);
-    const book = await res.json();
-    if (book.error) throw new Error(book.error);
+    let book = null;
+    try {
+      const res = await fetch(`/api/books/${encodeURIComponent(bookId)}`);
+      book = await res.json();
+      if (!res.ok || book.error) throw new Error(book.error || `HTTP ${res.status}`);
+    } catch (netErr) {
+      const cachedBook = await window.FolioOffline?.getPinnedBook(bookId);
+      if (cachedBook) {
+        book = cachedBook;
+        showToast("Opened pinned offline copy.");
+      } else {
+        throw netErr;
+      }
+    }
 
     state.activeBook = book;
+    updatePinOfflineButton(bookId);
     state.endnoteDocCache = {};
     state.annotations = book.annotations || [];
     state.bookmarks = book.bookmarks || [];
@@ -1785,22 +1797,26 @@ function handleReaderKeydown(e) {
     return;
   }
 
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    if (e.repeat) return;
+    e.preventDefault();
+    const dir = e.key === "ArrowLeft" ? -1 : 1;
+    if (isActiveBookPdf() && !e.shiftKey) {
+      const cur = window.FolioPdfViewer?.getCurrentPage() || 1;
+      window.FolioPdfViewer?.scrollToPage(cur + dir);
+      return;
+    }
+    const chapters = state.activeBook?.manifest?.chapters || [];
+    const nextIdx = state.currentChapterIndex + dir;
+    if (nextIdx >= 0 && nextIdx < chapters.length) {
+      loadChapter(nextIdx);
+    }
+    return;
+  }
+
   if (e.shiftKey) return;
 
-  if (e.key === "ArrowLeft") {
-    if (e.repeat) return;
-    e.preventDefault();
-    if (state.currentChapterIndex > 0) {
-      loadChapter(state.currentChapterIndex - 1);
-    }
-  } else if (e.key === "ArrowRight") {
-    if (e.repeat) return;
-    e.preventDefault();
-    const chapters = state.activeBook?.manifest?.chapters || [];
-    if (state.currentChapterIndex < chapters.length - 1) {
-      loadChapter(state.currentChapterIndex + 1);
-    }
-  } else if (e.key === "j" || e.key === "k") {
+  if (e.key === "j" || e.key === "k") {
     e.preventDefault();
     const delta = e.key === "j" ? 220 : -220;
     if (isActiveBookPdf()) {
@@ -2207,17 +2223,28 @@ function hideSelectionPopover() {
 
 async function saveReadingProgress(scrollPct = 0) {
   if (!state.activeBook) return;
+  const body = {
+    chapter_index: state.currentChapterIndex,
+    scroll_percent: Number(scrollPct) || 0,
+  };
+  const url = `/api/books/${encodeURIComponent(state.activeBook.id)}/progress`;
   try {
-    await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/progress`, {
+    const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        chapter_index: state.currentChapterIndex,
-        scroll_percent: Number(scrollPct) || 0,
-      }),
+      body: JSON.stringify(body),
     });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
   } catch (e) {
-    // Non-blocking
+    if (window.FolioOffline) {
+      await window.FolioOffline.enqueueMutation({ bookId: state.activeBook.id, url, method: "POST", body, kind: "progress" }).catch(() => {});
+      await window.FolioOffline.updatePinnedBookSnapshot(state.activeBook.id, (b) => ({
+        ...b,
+        last_chapter_index: body.chapter_index,
+        scroll_percent: body.scroll_percent,
+      }));
+      refreshOfflineStatusPill();
+    }
   }
 }
 
@@ -2526,16 +2553,9 @@ function openAnnotationEditor(selectedText, existingAnn = null) {
 
 async function saveAnnotationToServer(payload) {
   if (!state.activeBook) return null;
-  try {
-    const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/annotations`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (data.error) throw new Error(data.error);
-
-    const saved = data.annotation;
+  const bookId = state.activeBook.id;
+  const url = `/api/books/${encodeURIComponent(bookId)}/annotations`;
+  const applyLocal = (saved, msg) => {
     const idx = state.annotations.findIndex((a) => a.id === saved.id);
     if (idx !== -1) state.annotations[idx] = saved;
     else state.annotations.push(saved);
@@ -2546,9 +2566,45 @@ async function saveAnnotationToServer(payload) {
     } else {
       applySavedHighlightsToIframe();
     }
-    showToast("Highlight saved locally.");
+    window.FolioOffline?.updatePinnedBookSnapshot(bookId, (b) => ({
+      ...b,
+      annotations: [...state.annotations],
+    }));
+    showToast(msg);
     return saved;
+  };
+
+  try {
+    if (navigator.onLine === false) throw new TypeError("Offline");
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+    return applyLocal(data.annotation, "Highlight saved locally.");
   } catch (e) {
+    if (window.FolioOffline && (navigator.onLine === false || e instanceof TypeError)) {
+      const nowIso = new Date().toISOString();
+      const localAnn = {
+        ...payload,
+        id: payload.id || `ann_off_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        book_id: bookId,
+        tags: JSON.stringify(payload.tags || []),
+        created_at: payload.created_at || nowIso,
+        updated_at: nowIso,
+      };
+      await window.FolioOffline.enqueueMutation({
+        bookId,
+        url,
+        method: "POST",
+        body: { ...payload, id: localAnn.id },
+        kind: "annotation_upsert",
+      });
+      refreshOfflineStatusPill();
+      return applyLocal(localAnn, "✈️ Saved offline — will sync when online.");
+    }
     showToast(`Failed to save highlight: ${e.message}`);
     return null;
   }
@@ -3195,12 +3251,20 @@ function initEventListeners() {
     }
   });
 
-  // Sidebars
+  // Sidebars (mutually exclusive on narrow mobile/tablet screens <= 900px)
   el.btnToggleLeftSidebar.addEventListener("click", () => {
+    const opening = el.leftSidebar.classList.contains("collapsed");
     el.leftSidebar.classList.toggle("collapsed");
+    if (opening && window.innerWidth <= 900) {
+      el.rightSidebar.classList.add("collapsed");
+    }
   });
   el.btnToggleRightSidebar.addEventListener("click", () => {
+    const opening = el.rightSidebar.classList.contains("collapsed");
     el.rightSidebar.classList.toggle("collapsed");
+    if (opening && window.innerWidth <= 900) {
+      el.leftSidebar.classList.add("collapsed");
+    }
   });
 
   document.querySelectorAll("[data-left-tab]").forEach((btn) => {
@@ -3388,6 +3452,7 @@ function initEventListeners() {
   }
   initBookMetadataModal();
   initWorkbenchModal();
+  initOfflineSupport();
   document.querySelectorAll("[data-lens-prompt]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const prompt = btn.dataset.lensPrompt || "";
@@ -4995,6 +5060,85 @@ function initWorkbenchModal() {
       showToast("Failed to save comparison.");
     }
   });
+}
+
+async function updatePinOfflineButton(bookId) {
+  const lbl = document.getElementById("pinOfflineLabel");
+  if (!lbl || !bookId || !window.FolioOffline) return;
+  const pinned = await window.FolioOffline.isPinned(bookId);
+  lbl.textContent = pinned ? "Pinned Offline (Unpin)" : "Pin for Offline";
+}
+
+async function refreshOfflineStatusPill() {
+  const pill = document.getElementById("offlineStatusPill");
+  if (!pill) return;
+  const isOffline = navigator.onLine === false;
+  const pending = window.FolioOffline ? await window.FolioOffline.getOutboxCount() : 0;
+  if (!isOffline && pending === 0) {
+    pill.classList.add("hidden");
+    return;
+  }
+  pill.classList.remove("hidden");
+  if (isOffline) {
+    pill.textContent = pending > 0 ? `✈️ Offline (${pending} queued)` : "✈️ Offline";
+  } else {
+    pill.textContent = `⏳ Syncing ${pending}...`;
+  }
+}
+
+function initOfflineSupport() {
+  const btnPin = document.getElementById("btnPinOffline");
+  const pill = document.getElementById("offlineStatusPill");
+
+  btnPin?.addEventListener("click", async () => {
+    if (!state.activeBook || !window.FolioOffline) return;
+    el.exportMenuPopover?.classList.add("hidden");
+    const bookId = state.activeBook.id;
+    const already = await window.FolioOffline.isPinned(bookId);
+    if (already) {
+      await window.FolioOffline.unpinBook(bookId);
+      await updatePinOfflineButton(bookId);
+      showToast("Removed book from offline storage.");
+      return;
+    }
+    const lbl = document.getElementById("pinOfflineLabel");
+    if (lbl) lbl.textContent = "Pinning...";
+    showToast("Caching book for offline reading...");
+    try {
+      const snap = {
+        ...state.activeBook,
+        annotations: state.annotations,
+        bookmarks: state.bookmarks,
+        chats: state.chats,
+        reading_report: state.readingReportMarkdown,
+      };
+      const res = await window.FolioOffline.pinBook(snap, (done, total) => {
+        if (lbl && total > 1) lbl.textContent = `Pinning (${done}/${total})...`;
+      });
+      await updatePinOfflineButton(bookId);
+      showToast(`📌 Pinned for offline reading (${res.cachedUrls} cached files)!`);
+    } catch (err) {
+      await updatePinOfflineButton(bookId);
+      showToast(`Offline pin failed: ${err.message}`);
+    }
+  });
+
+  const tryFlush = async (announce = false) => {
+    await refreshOfflineStatusPill();
+    if (!window.FolioOffline || navigator.onLine === false) return;
+    const before = await window.FolioOffline.getOutboxCount();
+    if (before === 0) return;
+    const res = await window.FolioOffline.flushOutbox();
+    await refreshOfflineStatusPill();
+    if (announce && res.flushed > 0) {
+      showToast(`☁️ Synced ${res.flushed} offline change(s)!`);
+    }
+  };
+
+  pill?.addEventListener("click", () => tryFlush(true));
+  window.addEventListener("online", () => tryFlush(true));
+  window.addEventListener("offline", () => refreshOfflineStatusPill());
+  tryFlush(false);
 }
 
 (async function init() {

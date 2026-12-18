@@ -38,10 +38,12 @@ from .config import (
 from .db import (
     chunked,
     compute_progress_summary,
+    delete_annotation_fts,
     get_db,
     get_setting,
     index_book_chapters_fts,
     invalidate_progress_meta_cache,
+    parse_concept_tags,
     parse_pdf_page_number,
     set_setting,
     upsert_annotation_fts,
@@ -58,24 +60,20 @@ from .pdf_reader import (
     parse_pdf_file,
 )
 
-_DRIVE_TOKEN_CACHE = {"access_token": "", "expires_at": 0.0}
-_DRIVE_TOKEN_LOCK = threading.Lock()
-
-_DRIVE_HTTP_LOCK = threading.Lock()
-_DRIVE_HTTP_CLIENT: Optional[httpx.Client] = None
-
-
-def _get_drive_client() -> httpx.Client:
-    """Shared keep-alive HTTP client for Google Drive REST & OAuth calls."""
-    global _DRIVE_HTTP_CLIENT
-    with _DRIVE_HTTP_LOCK:
-        if _DRIVE_HTTP_CLIENT is None or _DRIVE_HTTP_CLIENT.is_closed:
-            _DRIVE_HTTP_CLIENT = httpx.Client(
-                timeout=httpx.Timeout(120.0, connect=15.0),
-                follow_redirects=True,
-                limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
-            )
-        return _DRIVE_HTTP_CLIENT
+from .drive_client import (
+    _get_drive_client,
+    drive_rest_download,
+    drive_rest_find_by_name,
+    drive_rest_json,
+    drive_rest_search_epubs,
+    drive_rest_upload_file,
+    get_drive_access_token,
+    get_drive_oauth_config,
+    has_drive_oauth,
+    invalidate_drive_token_cache,
+    run_gdrive,
+    set_drive_token_cache,
+)
 
 _META_ENRICH_LOCK = threading.Lock()
 _META_ENRICH_RUNNING = False
@@ -104,169 +102,6 @@ def _get_book_sync_lock(book_id: str) -> threading.Lock:
             lock = threading.Lock()
             _BOOK_SYNC_LOCKS[book_id] = lock
         return lock
-
-
-def run_gdrive(args: list, timeout: int = 60) -> subprocess.CompletedProcess:
-    env = os.environ.copy()
-    env["PATH"] = f"/Users/dr_geoff/.gemini/antigravity/bin:{env.get('PATH', '')}"
-    cmd = [GDRIVE_BIN] + args
-    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
-
-
-def get_drive_oauth_config() -> dict:
-    return {
-        "client_id": os.environ.get("GOOGLE_CLIENT_ID", "").strip() or get_setting("google_client_id", "").strip(),
-        "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", "").strip() or get_setting("google_client_secret", "").strip(),
-        "refresh_token": os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip() or get_setting("google_refresh_token", "").strip(),
-    }
-
-
-def has_drive_oauth() -> bool:
-    cfg = get_drive_oauth_config()
-    return bool(cfg["client_id"] and cfg["client_secret"] and cfg["refresh_token"])
-
-
-def set_drive_token_cache(access_token: str, expires_in: float = 3500.0):
-    with _DRIVE_TOKEN_LOCK:
-        _DRIVE_TOKEN_CACHE["access_token"] = access_token
-        _DRIVE_TOKEN_CACHE["expires_at"] = time.time() + float(expires_in)
-
-
-def get_drive_access_token() -> str:
-    with _DRIVE_TOKEN_LOCK:
-        if _DRIVE_TOKEN_CACHE["access_token"] and time.time() < _DRIVE_TOKEN_CACHE["expires_at"] - 60:
-            return _DRIVE_TOKEN_CACHE["access_token"]
-        cfg = get_drive_oauth_config()
-        if not (cfg["client_id"] and cfg["client_secret"] and cfg["refresh_token"]):
-            raise RuntimeError("Google Drive OAuth is not configured.")
-        client = _get_drive_client()
-        resp = client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "client_id": cfg["client_id"],
-                "client_secret": cfg["client_secret"],
-                "refresh_token": cfg["refresh_token"],
-                "grant_type": "refresh_token",
-            },
-            timeout=30.0,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"Google OAuth token refresh failed ({resp.status_code}): {resp.text}")
-        data = resp.json()
-        tok = data["access_token"]
-        _DRIVE_TOKEN_CACHE["access_token"] = tok
-        _DRIVE_TOKEN_CACHE["expires_at"] = time.time() + float(data.get("expires_in", 3500))
-        return tok
-
-
-def drive_rest_json(url: str, method: str = "GET", body_bytes: Optional[bytes] = None, content_type: str = "application/json") -> dict:
-    token = get_drive_access_token()
-    headers = {"Authorization": f"Bearer {token}"}
-    if body_bytes is not None:
-        headers["Content-Type"] = content_type
-    client = _get_drive_client()
-    resp = client.request(method, url, content=body_bytes, headers=headers, timeout=60.0)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Google Drive API error ({resp.status_code}): {resp.text}")
-    return resp.json() if resp.text else {}
-
-
-def drive_rest_download(file_id: str, out_path: Path):
-    token = get_drive_access_token()
-    url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
-    client = _get_drive_client()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.{secrets.token_hex(6)}.tmp")
-    try:
-        with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}, timeout=120.0) as resp:
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Google Drive download error ({resp.status_code}): {resp.read().decode('utf-8', errors='replace')}")
-            with tmp_path.open("wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
-        os.replace(tmp_path, out_path)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def drive_rest_upload_file(
-    name: str,
-    data_bytes: bytes,
-    mime_type: str,
-    parent_id: str = "",
-    existing_id: str = "",
-    target_mime: str = "",
-) -> dict:
-    token = get_drive_access_token()
-    boundary = f"folio_{secrets.token_hex(12)}"
-    meta: dict = {"name": name}
-    if target_mime:
-        meta["mimeType"] = target_mime
-    if parent_id and not existing_id:
-        meta["parents"] = [parent_id]
-
-    parts = [
-        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{json.dumps(meta)}\r\n".encode("utf-8"),
-        f"--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n".encode("utf-8") + data_bytes + b"\r\n",
-        f"--{boundary}--\r\n".encode("utf-8"),
-    ]
-    body = b"".join(parts)
-    if existing_id:
-        url = f"https://www.googleapis.com/upload/drive/v3/files/{urllib.parse.quote(existing_id)}?uploadType=multipart&fields=id,name,webViewLink"
-        method = "PATCH"
-    else:
-        url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink"
-        method = "POST"
-    client = _get_drive_client()
-    resp = client.request(
-        method,
-        url,
-        content=body,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": f"multipart/related; boundary={boundary}",
-        },
-        timeout=60.0,
-    )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Google Drive upload error ({resp.status_code}): {resp.text}")
-    return resp.json()
-
-
-def drive_rest_search_epubs() -> list:
-    files = []
-    page_token = ""
-    while True:
-        params = {
-            "q": "trashed = false and (mimeType = 'application/epub+zip' or name contains '.epub')",
-            "fields": "nextPageToken, files(id, name, size, modifiedTime, webViewLink, parents)",
-            "pageSize": "500",
-        }
-        if page_token:
-            params["pageToken"] = page_token
-        url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
-        data = drive_rest_json(url)
-        files.extend(data.get("files") or [])
-        page_token = data.get("nextPageToken") or ""
-        if not page_token:
-            break
-    return files
-
-
-def drive_rest_find_by_name(name: str, parent_id: str = "") -> str:
-    safe_name = name.replace("'", "\\'")
-    q = f"trashed = false and name = '{safe_name}'"
-    if parent_id:
-        safe_parent = parent_id.replace("'", "\\'")
-        q += f" and '{safe_parent}' in parents"
-    params = {"q": q, "fields": "files(id)", "pageSize": "1"}
-    data = drive_rest_json("https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params))
-    files = data.get("files") or []
-    return files[0]["id"] if files else ""
 
 
 def is_ignored_epub(item_or_book: dict, extra_ignored_folder_ids: Optional[Set[str]] = None) -> bool:
@@ -387,7 +222,7 @@ def get_all_books() -> list:
                    COALESCE(ac.cnt, 0) AS annotation_count
             FROM books b
             LEFT JOIN (
-                SELECT book_id, COUNT(*) AS cnt FROM annotations GROUP BY book_id
+                SELECT book_id, COUNT(*) AS cnt FROM annotations WHERE COALESCE(deleted_at, '') = '' GROUP BY book_id
             ) ac ON ac.book_id = b.id
             WHERE b.id NOT IN (SELECT id FROM hidden_books)
             ORDER BY
@@ -546,7 +381,7 @@ def restore_hidden_book(book_id: str) -> dict:
                    COALESCE(b.format, 'epub') AS format,
                    COALESCE(b.pdf_category, '') AS pdf_category,
                    COALESCE(b.page_count, 0) AS page_count,
-                   (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id) AS annotation_count
+                   (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id AND COALESCE(a.deleted_at, '') = '') AS annotation_count
             FROM books b WHERE b.id = ?
             """,
             (book_id,),
@@ -1571,382 +1406,15 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
     threading.Thread(target=_worker, daemon=True, name="folio-meta-enrich").start()
 
 
-def try_import_annotations_from_drive(book_id: str, epub_name: str):
-    """If local DB has 0 annotations for this book, check if a companion .annotations.json exists on Drive."""
-    conn = get_db()
-    try:
-        count = conn.execute("SELECT COUNT(*) AS c FROM annotations WHERE book_id = ?", (book_id,)).fetchone()["c"]
-        if count > 0:
-            return
-    finally:
-        conn.close()
-
-    comp_name = companion_filename_for(epub_name, ".annotations.json")
-    tmp_path = ""
-    try:
-        comp_id = ""
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-            tmp_path = tf.name
-        downloaded_ok = False
-        if has_drive_oauth():
-            comp_id = drive_rest_find_by_name(comp_name)
-            if not comp_id:
-                return
-            drive_rest_download(comp_id, Path(tmp_path))
-            downloaded_ok = os.path.exists(tmp_path)
-        elif os.path.exists(GDRIVE_BIN):
-            proc = run_gdrive(["readonly", "search", "--name-exact", comp_name, "--json"], timeout=30)
-            if proc.returncode != 0:
-                return
-            files = json.loads(proc.stdout or "[]")
-            if not files:
-                return
-            comp_id = files[0]["id"]
-            dl = run_gdrive(["readonly", "download", comp_id, "--out", tmp_path], timeout=30)
-            downloaded_ok = dl.returncode == 0 and os.path.exists(tmp_path)
-        else:
-            return
-
-        if downloaded_ok:
-            data = json.loads(Path(tmp_path).read_text(encoding="utf-8"))
-            anns = data.get("annotations", [])
-            conn = get_db()
-            try:
-                with conn:
-                    conn.execute("UPDATE books SET annotations_drive_id = ? WHERE id = ?", (comp_id, book_id))
-                    for a in anns:
-                        raw_pdf_pg = int(a.get("pdf_page") or 0) or parse_pdf_page_number(a.get("page_number") or "")
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO annotations
-                            (id, book_id, chapter_index, chapter_href, chapter_title, page_number, pdf_page, selected_text, note, gemini_response, color, occurrence_index, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                a["id"],
-                                book_id,
-                                a.get("chapter_index", 0),
-                                a.get("chapter_href", ""),
-                                a.get("chapter_title", ""),
-                                a.get("page_number", ""),
-                                raw_pdf_pg,
-                                a.get("selected_text", ""),
-                                a.get("note", ""),
-                                a.get("gemini_response", ""),
-                                a.get("color", "yellow"),
-                                a.get("occurrence_index", 0),
-                                a.get("created_at", datetime.now(timezone.utc).isoformat()),
-                                a.get("updated_at", datetime.now(timezone.utc).isoformat()),
-                            ),
-                        )
-                        upsert_annotation_fts({**a, "book_id": book_id}, conn=conn)
-            finally:
-                conn.close()
-    except Exception as e:
-        print(f"Optional Drive annotation import notice: {e}", file=sys.stderr)
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-
-
-def sync_annotations_to_drive(book_id: str) -> dict:
-    """Uploads or updates companion .annotations.json and - Notes.md on Google Drive."""
-    with _get_book_sync_lock(book_id):
-        return _sync_annotations_to_drive_locked(book_id)
-
-
-def _sync_annotations_to_drive_locked(book_id: str) -> dict:
-    conn = get_db()
-    try:
-        book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
-        if not book_row:
-            raise ValueError("Book not found")
-        book = dict(book_row)
-        ann_rows = conn.execute(
-            "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
-            (book_id,),
-        ).fetchall()
-        annotations = [dict(r) for r in ann_rows]
-    finally:
-        conn.close()
-
-    parent_id = book.get("parent_folder_id") or ""
-    if not parent_id and not has_drive_oauth() and os.path.exists(GDRIVE_BIN):
-        info_proc = run_gdrive(["readonly", "info", book_id, "--json"], timeout=30)
-        if info_proc.returncode == 0:
-            try:
-                info_data = json.loads(info_proc.stdout)
-                parents = info_data.get("parents") or []
-                if parents:
-                    parent_id = parents[0]
-            except Exception:
-                pass
-
-    json_filename = companion_filename_for(book["name"], ".annotations.json")
-    md_filename = companion_filename_for(book["name"], " - Notes.md")
-
-    payload = {
-        "book_id": book_id,
-        "book_name": book["name"],
-        "title": book.get("title"),
-        "author": book.get("author"),
-        "last_chapter_index": book.get("last_chapter_index", 0),
-        "scroll_percent": book.get("scroll_percent", 0.0),
-        "synced_at": datetime.now(timezone.utc).isoformat(),
-        "annotations": annotations,
-    }
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="epub_sync_"))
-    try:
-        json_text = json.dumps(payload, indent=2, ensure_ascii=False)
-        md_text = format_annotations_markdown(book, annotations)
-        json_bytes = json_text.encode("utf-8")
-        md_bytes = md_text.encode("utf-8")
-
-        if has_drive_oauth():
-            drive_json_id = book.get("annotations_drive_id") or drive_rest_find_by_name(json_filename, parent_id=parent_id)
-            up_res = drive_rest_upload_file(
-                json_filename, json_bytes, "application/json", parent_id=parent_id, existing_id=drive_json_id
-            )
-            drive_json_id = up_res.get("id", drive_json_id)
-            md_id = book.get("md_drive_id") or drive_rest_find_by_name(md_filename, parent_id=parent_id)
-            md_res = drive_rest_upload_file(
-                md_filename, md_bytes, "text/markdown", parent_id=parent_id, existing_id=md_id
-            )
-            md_id = md_res.get("id", md_id)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            conn = get_db()
-            try:
-                with conn:
-                    conn.execute(
-                        "UPDATE books SET annotations_drive_id = ?, md_drive_id = ?, last_synced_at = ?, annotations_dirty_at = '' WHERE id = ?",
-                        (drive_json_id, md_id, now_iso, book_id),
-                    )
-            finally:
-                conn.close()
-            return {
-                "status": "synced",
-                "synced_via": "Google Drive OAuth",
-                "annotations_drive_id": drive_json_id,
-                "md_drive_id": md_id,
-                "json_filename": json_filename,
-                "md_filename": md_filename,
-                "count": len(annotations),
-            }
-
-        json_path = tmp_dir / json_filename
-        json_path.write_text(json_text, encoding="utf-8")
-        md_path = tmp_dir / md_filename
-        md_path.write_text(md_text, encoding="utf-8")
-
-        drive_json_id = book.get("annotations_drive_id") or ""
-        if not drive_json_id:
-            search_proc = run_gdrive(["readonly", "search", "--name-exact", json_filename, "--json"], timeout=30)
-            if search_proc.returncode == 0:
-                found = json.loads(search_proc.stdout or "[]")
-                if found:
-                    drive_json_id = found[0]["id"]
-
-        if drive_json_id:
-            up_proc = run_gdrive(
-                ["mutate", "update", drive_json_id, str(json_path), "--mime-type", "application/json", "--json"],
-                timeout=60,
-            )
-            if up_proc.returncode != 0:
-                drive_json_id = ""
-
-        if not drive_json_id:
-            cmd = ["mutate", "upload", str(json_path), "--mime-type", "application/json", "--json"]
-            if parent_id:
-                cmd.extend(["--parent", parent_id])
-            up_proc = run_gdrive(cmd, timeout=60)
-            if up_proc.returncode != 0:
-                err_msg = up_proc.stderr.strip() or up_proc.stdout.strip()
-                if "no credentials" in err_msg.lower() or "auth login" in err_msg.lower():
-                    my_drive = None
-                    cloud_dir = Path.home() / "Library" / "CloudStorage"
-                    if cloud_dir.exists():
-                        for gd in sorted(cloud_dir.glob("GoogleDrive-*")):
-                            cand = gd / "My Drive"
-                            if cand.is_dir():
-                                my_drive = cand
-                                break
-                    if my_drive:
-                        folder_rel = (book.get("folder_path") or "").strip("/")
-                        target_dir = (my_drive / folder_rel) if (folder_rel and (my_drive / folder_rel).is_dir()) else (my_drive / "Folio Reading Notes")
-                    else:
-                        target_dir = BASE_DIR / "synced_notes"
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    (target_dir / json_filename).write_text(json_text, encoding="utf-8")
-                    (target_dir / md_filename).write_text(md_text, encoding="utf-8")
-
-                    now_iso = datetime.now(timezone.utc).isoformat()
-                    conn = get_db()
-                    try:
-                        with conn:
-                            conn.execute("UPDATE books SET last_synced_at = ? WHERE id = ?", (now_iso, book_id))
-                    finally:
-                        conn.close()
-
-                    return {
-                        "status": "synced",
-                        "synced_via": "Google Drive for Desktop",
-                        "local_folder": str(target_dir),
-                        "json_filename": json_filename,
-                        "md_filename": md_filename,
-                        "count": len(annotations),
-                    }
-                raise RuntimeError(f"Drive upload failed: {err_msg}")
-            try:
-                up_data = json.loads(up_proc.stdout)
-                drive_json_id = up_data.get("id", "")
-            except Exception:
-                pass
-
-        md_drive_id = ""
-        search_md = run_gdrive(["readonly", "search", "--name-exact", md_filename, "--json"], timeout=30)
-        if search_md.returncode == 0:
-            found_md = json.loads(search_md.stdout or "[]")
-            if found_md:
-                md_drive_id = found_md[0]["id"]
-
-        if md_drive_id:
-            run_gdrive(["mutate", "update", md_drive_id, str(md_path), "--mime-type", "text/markdown"], timeout=60)
-        else:
-            cmd_md = ["mutate", "upload", str(md_path), "--mime-type", "text/markdown"]
-            if parent_id:
-                cmd_md.extend(["--parent", parent_id])
-            run_gdrive(cmd_md, timeout=60)
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        conn = get_db()
-        try:
-            with conn:
-                conn.execute(
-                    "UPDATE books SET annotations_drive_id = ?, md_drive_id = COALESCE(NULLIF(?, ''), md_drive_id), last_synced_at = ?, annotations_dirty_at = '' WHERE id = ?",
-                    (drive_json_id, md_drive_id, now_iso, book_id),
-                )
-        finally:
-            conn.close()
-
-        return {
-            "status": "synced",
-            "annotations_drive_id": drive_json_id,
-            "json_filename": json_filename,
-            "md_filename": md_filename,
-            "synced_at": now_iso,
-            "count": len(annotations),
-        }
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
-def export_notes_to_gdoc(book_id: str) -> dict:
-    """Exports book highlights & notes as a Google Doc in Google Drive."""
-    conn = get_db()
-    try:
-        book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
-        if not book_row:
-            raise RuntimeError("Book not found")
-        ann_rows = conn.execute(
-            "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
-            (book_id,),
-        ).fetchall()
-    finally:
-        conn.close()
-
-    book = dict(book_row)
-    md_text = format_annotations_markdown(book, [dict(r) for r in ann_rows])
-    doc_name = companion_filename_for(book["name"], " — Reading Notes")
-    if has_drive_oauth():
-        return drive_rest_upload_file(
-            doc_name,
-            md_text.encode("utf-8"),
-            "text/markdown",
-            parent_id=book.get("parent_folder_id") or "",
-            target_mime="application/vnd.google-apps.document",
-        )
-    doc_name_md = doc_name + ".md"
-    tmp_path = Path(tempfile.gettempdir()) / doc_name_md
-    tmp_path.write_text(md_text, encoding="utf-8")
-
-    cmd = ["mutate", "upload", str(tmp_path), "--mime-type", "application/vnd.google-apps.document", "--json"]
-    if book.get("parent_folder_id"):
-        cmd.extend(["--parent", book["parent_folder_id"]])
-
-    proc = run_gdrive(cmd, timeout=45)
-    try:
-        tmp_path.unlink(missing_ok=True)
-    except Exception:
-        pass
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Failed to upload Google Doc")
-    return json.loads(proc.stdout)
-
-
-def schedule_book_auto_sync(book_id: str, delay_seconds: float = 15.0):
-    """Debounces background Drive sync shortly after any annotation create/update/delete."""
-    def _run():
-        with _AUTO_SYNC_LOCK:
-            _AUTO_SYNC_TIMERS.pop(book_id, None)
-        try:
-            sync_annotations_to_drive(book_id)
-        except Exception as exc:
-            print(f"Auto-sync warning ({book_id}): {exc}", flush=True)
-
-    with _AUTO_SYNC_LOCK:
-        prev = _AUTO_SYNC_TIMERS.get(book_id)
-        if prev:
-            prev.cancel()
-        t = threading.Timer(delay_seconds, _run)
-        t.daemon = True
-        _AUTO_SYNC_TIMERS[book_id] = t
-        t.start()
-
-
-def sync_dirty_books_to_drive() -> int:
-    conn = get_db()
-    try:
-        rows = conn.execute(
-            """
-            SELECT b.id FROM books b
-            WHERE (b.annotations_dirty_at IS NOT NULL AND b.annotations_dirty_at != ''
-                   AND (b.last_synced_at IS NULL OR b.last_synced_at = '' OR b.annotations_dirty_at > b.last_synced_at))
-               OR EXISTS (
-                SELECT 1 FROM annotations a
-                WHERE a.book_id = b.id
-                  AND (b.last_synced_at IS NULL OR b.last_synced_at = '' OR a.updated_at > b.last_synced_at)
-            )
-            """
-        ).fetchall()
-        book_ids = [r["id"] for r in rows]
-    finally:
-        conn.close()
-
-    synced = 0
-    for bid in book_ids:
-        try:
-            sync_annotations_to_drive(bid)
-            synced += 1
-        except Exception as exc:
-            print(f"Periodic sync warning ({bid}): {exc}", flush=True)
-    return synced
-
-
-def start_periodic_drive_sync(interval_seconds: int = 900):
-    def _loop():
-        while True:
-            time.sleep(interval_seconds)
-            try:
-                sync_dirty_books_to_drive()
-            except Exception:
-                pass
-
-    t = threading.Thread(target=_loop, daemon=True, name="folio-periodic-drive-sync")
-    t.start()
+from .drive_sync import (  # noqa: E402
+    export_notes_to_gdoc,
+    merge_remote_annotations_payload,
+    schedule_book_auto_sync,
+    start_periodic_drive_sync,
+    sync_annotations_to_drive,
+    sync_dirty_books_to_drive,
+    try_import_annotations_from_drive,
+)
 
 
 # --- Scoped PDF Sync & BookTool Compilation ---

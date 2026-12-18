@@ -680,7 +680,7 @@ def search_all_books_and_notes(
             book_where.append("EXISTS (SELECT 1 FROM project_books pb WHERE pb.project_id = ? AND pb.book_id = b.id)")
             book_params.append(project_f)
 
-        ann_where = list(book_where)
+        ann_where = ["COALESCE(a.deleted_at, '') = ''"] + list(book_where)
         ann_params = list(book_params)
         if color_f:
             ann_where.append("LOWER(COALESCE(a.color, 'yellow')) = ?")

@@ -11,7 +11,9 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
-DB_PATH = str(Path(__file__).resolve().parent / "data" / "reader.db")
+from folio.config import DB_PATH as _FOLIO_DB_PATH
+
+DB_PATH = str(_FOLIO_DB_PATH)
 
 
 def strip_ns(tag: str) -> str:
@@ -129,10 +131,11 @@ def main():
     except Exception as e:
         print(f"Warn {book_id}: {e}", file=sys.stderr)
     finally:
-        try:
-            os.remove(epub_path)
-        except Exception:
-            pass
+        if "--cleanup" in sys.argv[3:]:
+            try:
+                os.remove(epub_path)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

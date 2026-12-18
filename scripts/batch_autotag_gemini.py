@@ -8,12 +8,12 @@ import re
 import sqlite3
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 import sys
 sys.path.insert(0, str(BASE_DIR))
-import server
+from folio.config import DB_PATH
+from folio.gemini import call_gemini_interactions_api
 
-DB_PATH = BASE_DIR / "data" / "reader.db"
 SEED_PATH = BASE_DIR / "tag_seed.json"
 
 ALLOWED_TAGS = [
@@ -67,7 +67,7 @@ def run_autotag():
             + "\n".join(lines)
         )
         try:
-            res = server.call_gemini_interactions_api(prompt=prompt, model="gemini-4-hydrogen")
+            res = call_gemini_interactions_api(prompt=prompt, model="gemini-4-hydrogen")
             raw = (res.get("output_text") or "").strip()
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I | re.S).strip()
             items = json.loads(raw)

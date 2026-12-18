@@ -10,11 +10,12 @@ import sqlite3
 import sys
 import time
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
-import server
+from folio.config import DB_PATH as _FOLIO_DB_PATH
+from folio.gemini import call_gemini_interactions_api
 
-DB_PATH = str(BASE_DIR / "data" / "reader.db")
+DB_PATH = str(_FOLIO_DB_PATH)
 
 
 def run_batch_enrichment():
@@ -48,7 +49,7 @@ def run_batch_enrichment():
         )
 
         try:
-            res = server.call_gemini_interactions_api(prompt=prompt, model="gemini-3.5-flash-lite")
+            res = call_gemini_interactions_api(prompt=prompt, model="gemini-3.5-flash-lite")
             raw = res["output_text"].strip()
             # Extract JSON array
             m = re.search(r"\[[\s\S]*\]", raw)

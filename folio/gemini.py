@@ -88,15 +88,15 @@ def _extract_interaction_error(obj: dict, sse_event_name: str = "") -> str:
 
 
 _RETIRED_MODEL_REMAP = {
-    "gemini-4-argon": "gemini-4-hydrogen",
+    "gemini-4-argon": "gemini-4-helium",
 }
 
 
 def _model_fallback_order(primary_model: str) -> list:
     raw = (primary_model or "").strip()
-    primary = _RETIRED_MODEL_REMAP.get(raw, raw) or "gemini-4-hydrogen"
+    primary = _RETIRED_MODEL_REMAP.get(raw, raw) or "gemini-4-helium"
     order = [primary]
-    for m_cand in ("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-neon", "gemini-4-carbon"):
+    for m_cand in ("gemini-4-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-neon", "gemini-4-carbon"):
         if m_cand not in order:
             order.append(m_cand)
     return order
@@ -105,7 +105,7 @@ def _model_fallback_order(primary_model: str) -> list:
 def call_gemini_interactions_api(
     prompt: str,
     system_instruction: str = "",
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-4-helium",
     previous_interaction_id: str = "",
 ) -> dict:
     """
@@ -229,7 +229,7 @@ def _extract_stream_delta(event_obj: dict) -> Tuple[str, str]:
 def stream_gemini_interactions_api(
     prompt: str,
     system_instruction: str = "",
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-4-helium",
     previous_interaction_id: str = "",
 ) -> Iterator[Tuple[str, object]]:
     """

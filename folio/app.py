@@ -370,7 +370,7 @@ def api_drive_oauth_callback(request: Request, code: str = "", state: str = ""):
 @app.get("/api/status")
 def api_status():
     api_key = resolve_gemini_api_key()
-    model = get_setting("gemini_model", "gemini-4-hydrogen")
+    model = get_setting("gemini_model", "gemini-4-helium")
     oauth_cfg = get_drive_oauth_config()
     return {
         "ok": True,
@@ -409,7 +409,7 @@ def api_settings(request: Request, body: Optional[Dict[str, Any]] = Body(default
             "ok": True,
             "gemini_configured": bool(api_key),
             "gemini_key_masked": (api_key[:4] + "..." + api_key[-4:]) if len(api_key) > 8 else ("Configured" if api_key else ""),
-            "gemini_model": get_setting("gemini_model", "gemini-4-hydrogen"),
+            "gemini_model": get_setting("gemini_model", "gemini-4-helium"),
             "drive_oauth_connected": has_drive_oauth(),
             "passcode_enabled": bool(get_active_passcode()),
         },
@@ -544,7 +544,7 @@ def api_get_book(book_id: str):
         anns = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
+                "SELECT * FROM annotations WHERE book_id = ? AND COALESCE(deleted_at, '') = '' ORDER BY chapter_index ASC, created_at ASC",
                 (book_id,),
             ).fetchall()
         ]
@@ -758,6 +758,7 @@ def api_upsert_annotation(book_id: str, body: Optional[Dict[str, Any]] = Body(de
                     gemini_response = excluded.gemini_response,
                     color = excluded.color,
                     tags = CASE WHEN ? THEN excluded.tags ELSE COALESCE(annotations.tags, '[]') END,
+                    deleted_at = '',
                     updated_at = excluded.updated_at
                 WHERE annotations.book_id = excluded.book_id
                 """,
@@ -799,7 +800,10 @@ def api_delete_annotation(book_id: str, ann_id: str):
     conn = get_db()
     try:
         with conn:
-            conn.execute("DELETE FROM annotations WHERE id = ? AND book_id = ?", (ann_id, book_id))
+            conn.execute(
+                "UPDATE annotations SET deleted_at = ?, updated_at = ? WHERE id = ? AND book_id = ?",
+                (now_iso, now_iso, ann_id, book_id),
+            )
             delete_annotation_fts(ann_id, conn=conn)
             conn.execute("UPDATE books SET annotations_dirty_at = ? WHERE id = ?", (now_iso, book_id))
     finally:
@@ -824,7 +828,7 @@ def api_export_md(book_id: str):
     try:
         book_row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
         ann_rows = conn.execute(
-            "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
+            "SELECT * FROM annotations WHERE book_id = ? AND COALESCE(deleted_at, '') = '' ORDER BY chapter_index ASC, created_at ASC",
             (book_id,),
         ).fetchall()
     finally:
@@ -965,13 +969,13 @@ def api_list_concepts(project_id: str = Query("")):
                 SELECT a.book_id, a.color, a.tags
                 FROM annotations a
                 JOIN project_books pb ON pb.book_id = a.book_id
-                WHERE pb.project_id = ? AND COALESCE(a.tags, '[]') != '[]' AND COALESCE(a.tags, '') != ''
+                WHERE pb.project_id = ? AND COALESCE(a.deleted_at, '') = '' AND COALESCE(a.tags, '[]') != '[]' AND COALESCE(a.tags, '') != ''
                 """,
                 (proj,),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT book_id, color, tags FROM annotations WHERE COALESCE(tags, '[]') != '[]' AND COALESCE(tags, '') != ''"
+                "SELECT book_id, color, tags FROM annotations WHERE COALESCE(deleted_at, '') = '' AND COALESCE(tags, '[]') != '[]' AND COALESCE(tags, '') != ''"
             ).fetchall()
     finally:
         conn.close()
@@ -1005,7 +1009,7 @@ def _query_concept_entries(tag: str, color: str = "", project_id: str = "") -> L
     color_f = (color or "").strip().lower()
     proj_f = (project_id or "").strip()
 
-    where = ["LOWER(COALESCE(a.tags, '[]')) LIKE ?"]
+    where = ["COALESCE(a.deleted_at, '') = ''", "LOWER(COALESCE(a.tags, '[]')) LIKE ?"]
     params: list = [f'%"{clean_tag}"%']
     if color_f:
         where.append("LOWER(COALESCE(a.color, 'yellow')) = ?")
@@ -1145,7 +1149,7 @@ def api_get_project(project_id: str):
             """
             SELECT b.id, b.name, b.title, b.author, b.publisher, b.pub_year, b.format, b.entry_type,
                    pb.role, pb.notes, pb.added_at,
-                   (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id) AS annotation_count
+                   (SELECT COUNT(*) FROM annotations a WHERE a.book_id = b.id AND COALESCE(a.deleted_at, '') = '') AS annotation_count
             FROM project_books pb
             JOIN books b ON b.id = pb.book_id
             WHERE pb.project_id = ?
@@ -1374,7 +1378,7 @@ def api_argument_map(book_id: str, body: Optional[Dict[str, Any]] = Body(default
     if len(ch_text) > 250000:
         ch_text = ch_text[:250000] + "\n...[truncated]..."
 
-    model = get_setting("gemini_model", "gemini-4-hydrogen")
+    model = get_setting("gemini_model", "gemini-4-helium")
     prompt = (
         f'Analyze the following chapter from "{book.get("title") or book.get("name")}" '
         f"(Section: {ch.get('title')}) and extract a structured argument map.\n\n"
@@ -1435,7 +1439,7 @@ def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
                 continue
             bdict = dict(brow)
             anns = conn.execute(
-                "SELECT chapter_title, page_number, color, selected_text, note FROM annotations WHERE book_id = ? LIMIT 15",
+                "SELECT chapter_title, page_number, color, selected_text, note FROM annotations WHERE book_id = ? AND COALESCE(deleted_at, '') = '' LIMIT 15",
                 (bid,),
             ).fetchall()
             ann_lines = [
@@ -1456,7 +1460,7 @@ def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
     finally:
         conn.close()
 
-    model = get_setting("gemini_model", "gemini-4-hydrogen")
+    model = get_setting("gemini_model", "gemini-4-helium")
     prompt = (
         f'Compare how the following books approach the concept/question: "{topic}".\n'
         "Structure your response in clear Markdown with:\n"
@@ -1478,7 +1482,7 @@ def api_book_report(book_id: str, body: Optional[Dict[str, Any]] = Body(default=
         anns = [
             dict(r)
             for r in conn.execute(
-                "SELECT * FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC",
+                "SELECT * FROM annotations WHERE book_id = ? AND COALESCE(deleted_at, '') = '' ORDER BY chapter_index ASC, created_at ASC",
                 (book_id,),
             ).fetchall()
         ]
@@ -1520,7 +1524,7 @@ def api_book_report(book_id: str, body: Optional[Dict[str, Any]] = Body(default=
     structured_md = "\n".join(grouped_lines)
 
     if mode == "gemini":
-        model = data.get("model") or get_setting("gemini_model", "gemini-4-hydrogen")
+        model = data.get("model") or get_setting("gemini_model", "gemini-4-helium")
         template = (data.get("template") or "synthesis").strip().lower()
         if template == "abductive_source_note":
             sys_inst = (
@@ -1591,7 +1595,7 @@ def _build_gemini_chat_context(book_id: str, body: dict):
     chapter_index = int(body.get("chapter_index", 0))
     scope = body.get("scope") or "chapter"
     prev_id = (body.get("previous_interaction_id") or "").strip()
-    model = body.get("model") or get_setting("gemini_model", "gemini-4-hydrogen")
+    model = body.get("model") or get_setting("gemini_model", "gemini-4-helium")
 
     book = ensure_book_downloaded_and_parsed(book_id)
     chapters = (book.get("manifest") or {}).get("chapters") or []
@@ -1604,7 +1608,7 @@ def _build_gemini_chat_context(book_id: str, body: dict):
         anns = [
             dict(r)
             for r in conn.execute(
-                "SELECT chapter_title, color, selected_text, note FROM annotations WHERE book_id = ? ORDER BY chapter_index ASC, created_at ASC LIMIT 30",
+                "SELECT chapter_title, color, selected_text, note FROM annotations WHERE book_id = ? AND COALESCE(deleted_at, '') = '' ORDER BY chapter_index ASC, created_at ASC LIMIT 30",
                 (book_id,),
             ).fetchall()
         ]

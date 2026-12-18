@@ -2759,3 +2759,35 @@ body.focus-mode .exit-focus-btn {
   color: var(--text-muted);
   margin-top: 2px;
 }
+
+
+/* --- Phase 5: Keyboard Accessibility (:focus-visible) & Mobile Topbar Polish --- */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent, #8c4a27);
+  outline-offset: 2px;
+}
+
+@media (max-width: 900px) {
+  .topbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 52px;
+    padding-top: 6px;
+    padding-bottom: 6px;
+    gap: 6px;
+  }
+  .topbar-right {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .pdf-subtoolbar {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+}
