@@ -1519,8 +1519,8 @@ body {
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 12px;
-  width: 460px;
-  max-width: 92vw;
+  width: 92vw;
+  max-width: 460px;
   box-shadow: var(--shadow-lg);
   overflow: hidden;
 }
@@ -1778,14 +1778,14 @@ kbd {
 }
 
 .compare-result-box {
-  max-height: 340px;
+  max-height: 52vh;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-radius: 8px;
   border: 1px solid var(--border-color);
   background: var(--bg-app);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 13.5px;
+  line-height: 1.6;
 }
 
 .arg-map-card {

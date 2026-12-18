@@ -22,7 +22,7 @@ def _get_gemini_client() -> httpx.Client:
     with _GEMINI_HTTP_LOCK:
         if _GEMINI_HTTP_CLIENT is None or _GEMINI_HTTP_CLIENT.is_closed:
             _GEMINI_HTTP_CLIENT = httpx.Client(
-                timeout=httpx.Timeout(120.0, connect=15.0),
+                timeout=httpx.Timeout(180.0, connect=15.0),
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
         return _GEMINI_HTTP_CLIENT
@@ -130,12 +130,21 @@ def call_gemini_interactions_api(
         if active_prev_id:
             body["previous_interaction_id"] = active_prev_id
 
-        resp = client.post(
-            GEMINI_API_BASE,
-            json=body,
-            headers={"x-goog-api-key": api_key},
-            timeout=90.0,
-        )
+        try:
+            resp = client.post(
+                GEMINI_API_BASE,
+                json=body,
+                headers={"x-goog-api-key": api_key},
+                timeout=httpx.Timeout(150.0, connect=15.0),
+            )
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            print(
+                f"Gemini non-stream fallback from {candidate_model}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            last_err = f"Gemini ({candidate_model}): {exc}"
+            continue
         if resp.status_code == 200:
             cand_json = resp.json()
             cand_err = _extract_interaction_error(cand_json)
@@ -156,12 +165,21 @@ def call_gemini_interactions_api(
             # Stale or expired previous_interaction_id — retry once without chaining
             active_prev_id = ""
             body.pop("previous_interaction_id", None)
-            resp = client.post(
-                GEMINI_API_BASE,
-                json=body,
-                headers={"x-goog-api-key": api_key},
-                timeout=90.0,
-            )
+            try:
+                resp = client.post(
+                    GEMINI_API_BASE,
+                    json=body,
+                    headers={"x-goog-api-key": api_key},
+                    timeout=httpx.Timeout(150.0, connect=15.0),
+                )
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                print(
+                    f"Gemini non-stream retry fallback from {candidate_model}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_err = f"Gemini ({candidate_model}): {exc}"
+                continue
             if resp.status_code == 200:
                 cand_json = resp.json()
                 cand_err = _extract_interaction_error(cand_json)
@@ -259,7 +277,7 @@ def stream_gemini_interactions_api(
                 GEMINI_API_BASE,
                 json=body,
                 headers={"x-goog-api-key": api_key, "Accept": "text/event-stream"},
-                timeout=120.0,
+                timeout=httpx.Timeout(180.0, connect=15.0),
             ) as resp:
                 if resp.status_code in (404, 429, 500, 502, 503, 504):
                     err_body = resp.read().decode("utf-8", errors="replace")

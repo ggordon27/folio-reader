@@ -3792,21 +3792,89 @@ async function runBookComparison() {
   el.compareResultBox.classList.remove("hidden");
   el.compareResultBox.innerHTML = "✨ Comparing books with Gemini...";
   document.getElementById("compareSaveProjectRow")?.classList.add("hidden");
+  if (el.btnRunCompare) el.btnRunCompare.disabled = true;
+  let streamRafId = 0;
   try {
-    const res = await fetch("/api/gemini/compare", {
+    const res = await fetch("/api/gemini/compare/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ book_ids: [idA, idB], topic }),
     });
-    const data = await res.json();
-    if (data.error) throw new Error(data.error);
+    if (!res.ok || !res.body) {
+      const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      if (errData.code === "MISSING_API_KEY") {
+        el.settingsModal.classList.remove("hidden");
+        el.inputGeminiKey.focus();
+      }
+      throw new Error(errData.error || `Gemini error (${res.status})`);
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let streamedText = "";
+    let finalDone = null;
+    const flushStreamPaint = () => {
+      streamRafId = 0;
+      el.compareResultBox.innerHTML = renderMarkdown(streamedText);
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+
+      for (const block of parts) {
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          let ev;
+          try {
+            ev = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+          if (ev.type === "error") {
+            if (streamRafId) {
+              cancelAnimationFrame(streamRafId);
+              streamRafId = 0;
+            }
+            if (ev.code === "MISSING_API_KEY") {
+              el.settingsModal.classList.remove("hidden");
+              el.inputGeminiKey.focus();
+            }
+            throw new Error(ev.error || "Gemini comparison error");
+          } else if (ev.type === "delta" && ev.text) {
+            streamedText += ev.text;
+            if (!streamRafId) {
+              streamRafId = requestAnimationFrame(flushStreamPaint);
+            }
+          } else if (ev.type === "done") {
+            finalDone = ev;
+          }
+        }
+      }
+    }
+
+    if (streamRafId) {
+      cancelAnimationFrame(streamRafId);
+      streamRafId = 0;
+    }
+
+    const finalContent = (finalDone?.comparison || streamedText || "").trim();
+    if (!finalContent) {
+      throw new Error("Gemini returned an empty response.");
+    }
     _lastCompareResult = {
       book_ids: [idA, idB],
       topic,
-      content: data.comparison || "",
-      model: data.model || "",
+      content: finalContent,
+      model: finalDone?.model || "",
     };
-    el.compareResultBox.innerHTML = renderMarkdown(data.comparison || "No response.");
+    el.compareResultBox.innerHTML = renderMarkdown(finalContent);
     // Load projects into Save-to-Project selector
     try {
       const pRes = await fetch("/api/projects");
@@ -3822,7 +3890,10 @@ async function runBookComparison() {
       }
     } catch (_) {}
   } catch (e) {
+    if (streamRafId) cancelAnimationFrame(streamRafId);
     el.compareResultBox.innerHTML = `Comparison failed: ${escapeHtml(e.message)}`;
+  } finally {
+    if (el.btnRunCompare) el.btnRunCompare.disabled = false;
   }
 }
 

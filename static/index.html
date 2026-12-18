@@ -11,7 +11,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <title>Folio — Google Drive EPUB & PDF Reader & Gemini Companion</title>
   <link rel="stylesheet" href="/vendor/pdf_viewer.min.css" />
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
 </head>
 <body>
   <!-- TOP HEADER BAR -->
@@ -718,7 +718,7 @@
 
   <!-- MODAL: CROSS-BOOK CONCEPT COMPARISON -->
   <div id="compareModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card" style="max-width: 680px;">
+    <div class="modal-card" style="max-width: 780px;">
       <div class="modal-header">
         <h2>⚖️ Compare Books with Gemini</h2>
         <button id="btnCloseCompare" class="btn-close-xs">×</button>
@@ -885,7 +885,7 @@
 
   <!-- MODAL: RESEARCH WORKBENCH (CONCEPT LEDGER & PERSISTENT PROJECTS) -->
   <div id="workbenchModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="workbenchTitle">
-    <div class="modal-card" style="max-width: 860px; max-height: 86vh; display:flex; flex-direction:column;">
+    <div class="modal-card" style="max-width: 960px; max-height: 86vh; display:flex; flex-direction:column;">
       <div class="modal-header">
         <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
           <h2 id="workbenchTitle" style="margin:0;">🧭 Research Workbench</h2>
@@ -921,9 +921,9 @@
             <input type="text" id="wbNewProjectName" placeholder="New project name (e.g., Energy Economy Essay)..." style="flex:1; min-width:200px; padding:6px 10px; border:1px solid var(--border-color); border-radius:8px; background:var(--bg-app); color:var(--text-main);" />
             <button type="button" id="btnCreateProject" class="btn btn-primary btn-sm">+ New Project</button>
           </div>
-          <div style="display:grid; grid-template-columns: 230px 1fr; gap:14px; min-height:360px;">
+          <div style="display:grid; grid-template-columns: 230px minmax(0, 1fr); gap:16px; min-height:360px;">
             <div id="wbProjectsList" style="border-right:1px solid var(--border-color); padding-right:10px; overflow-y:auto; max-height:54vh;"></div>
-            <div id="wbProjectDetail" style="overflow-y:auto; max-height:54vh;">
+            <div id="wbProjectDetail" style="overflow-y:auto; max-height:54vh; min-width:0;">
               <p class="muted-hint">Select or create a Research Project to group sources, save Gemini comparisons &amp; memos, and export a complete Markdown + BibTeX + CSL-JSON ZIP dossier.</p>
             </div>
           </div>
@@ -938,6 +938,6 @@
   <script src="/vendor/pdf.min.js"></script>
   <script src="/offline.js?v=17"></script>
   <script src="/pdf_viewer.js?v=17"></script>
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

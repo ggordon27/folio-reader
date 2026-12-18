@@ -13,6 +13,9 @@ import zipfile
 _TEST_TMPDIR = tempfile.TemporaryDirectory(prefix="folio_test_")
 os.environ["FOLIO_DATA_DIR"] = _TEST_TMPDIR.name
 
+from unittest.mock import MagicMock, patch
+
+import httpx
 from fastapi.testclient import TestClient  # noqa: E402
 
 from folio.app import app  # noqa: E402
@@ -25,6 +28,7 @@ from folio.export import (  # noqa: E402
     format_csl_json,
     make_citekey,
 )
+from folio.gemini import call_gemini_interactions_api  # noqa: E402
 from folio.pdf_reader import classify_pdf_folder  # noqa: E402
 
 
@@ -204,6 +208,56 @@ class FolioCoreTests(unittest.TestCase):
             self.assertIn("README.md", names)
             self.assertIn("references.bib", names)
             self.assertIn("references.csl.json", names)
+
+    def test_gemini_non_stream_timeout_falls_back(self):
+        fake_ok = MagicMock()
+        fake_ok.status_code = 200
+        fake_ok.json.return_value = {
+            "id": "inter_2",
+            "status": "completed",
+            "output_text": "Fallback response",
+        }
+        fake_client = MagicMock()
+        fake_client.post.side_effect = [
+            httpx.ReadTimeout("The read operation timed out"),
+            fake_ok,
+        ]
+        with patch("folio.gemini.resolve_gemini_api_key", return_value="test-key"), patch(
+            "folio.gemini._get_gemini_client", return_value=fake_client
+        ):
+            res = call_gemini_interactions_api("Compare books", model="gemini-4-helium")
+        self.assertEqual(res["output_text"], "Fallback response")
+        self.assertEqual(res["model"], "gemini-4-hydrogen")
+        self.assertEqual(fake_client.post.call_count, 2)
+
+    def test_api_gemini_compare_stream(self):
+        def _fake_stream(prompt, model="gemini-4-helium", **_kwargs):
+            yield ("delta", "## 1. Core Theses\n")
+            yield ("delta", "Both authors analyze energy.")
+            yield (
+                "done",
+                {
+                    "id": "inter_cmp",
+                    "status": "completed",
+                    "output_text": "## 1. Core Theses\nBoth authors analyze energy.",
+                    "model": model,
+                },
+            )
+
+        with patch("folio.app.stream_gemini_interactions_api", side_effect=_fake_stream):
+            resp = self.client.post(
+                "/api/gemini/compare/stream",
+                json={"book_ids": ["b_russ", "b_malm"], "topic": "energy"},
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/event-stream", resp.headers.get("content-type", ""))
+        events = [
+            json.loads(line[5:].strip())
+            for line in resp.text.splitlines()
+            if line.startswith("data:")
+        ]
+        self.assertEqual([e["type"] for e in events], ["delta", "delta", "done"])
+        self.assertIn("Both authors analyze energy.", events[-1]["comparison"])
 
 
 if __name__ == "__main__":

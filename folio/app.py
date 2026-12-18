@@ -93,7 +93,7 @@ class SelectiveGZipMiddleware:
     """
     Wraps Starlette's GZipMiddleware but bypasses paths that must never be buffered or recompressed:
     - /pdf/* (already compressed PDFs; gzip breaks HTTP 206 byte-range progressive loading in PDF.js)
-    - /api/books/*/gemini/stream (SSE streams must flush chunks immediately without gzip buffering)
+    - /api/books/*/gemini/stream and /api/gemini/compare/stream (SSE streams must flush chunks immediately without gzip buffering)
     - /api/books/*/cover (already compressed JPEG/PNG/WebP thumbnails)
     """
 
@@ -104,7 +104,12 @@ class SelectiveGZipMiddleware:
     async def __call__(self, scope, receive, send):
         if scope.get("type") == "http":
             path = scope.get("path") or ""
-            if path.startswith("/pdf/") or path.endswith("/gemini/stream") or path.endswith("/cover"):
+            if (
+                path.startswith("/pdf/")
+                or path.endswith("/gemini/stream")
+                or path == "/api/gemini/compare/stream"
+                or path.endswith("/cover")
+            ):
                 await self.app_inner(scope, receive, send)
                 return
         await self.gzip(scope, receive, send)
@@ -1422,14 +1427,7 @@ def api_argument_map(book_id: str, body: Optional[Dict[str, Any]] = Body(default
     return {"map": parsed_map, "model": used_model, "chapter_index": ch_idx, "cached": False, "created_at": now_iso}
 
 
-@app.post("/api/gemini/compare")
-def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
-    data = body or {}
-    book_ids = [_require_valid_book_id(bid) for bid in (data.get("book_ids") or [])[:3]]
-    topic = (data.get("topic") or "").strip()
-    if len(book_ids) < 2 or not topic:
-        return JSONResponse({"error": "Provide at least 2 book_ids and a topic", "code": "ERROR"}, status_code=400)
-
+def _build_book_comparison_prompt(book_ids: List[str], topic: str) -> tuple[str, str]:
     conn = get_db()
     try:
         book_contexts = []
@@ -1467,8 +1465,63 @@ def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
         "1. Core Theses & Framings\n2. Key Points of Agreement & Divergence\n3. Cited Passages & Concepts from Each Work\n\n"
         + "\n\n---\n\n".join(book_contexts)
     )
+    return prompt, model
+
+
+@app.post("/api/gemini/compare")
+def api_gemini_compare(body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    book_ids = [_require_valid_book_id(bid) for bid in (data.get("book_ids") or [])[:3]]
+    topic = (data.get("topic") or "").strip()
+    if len(book_ids) < 2 or not topic:
+        return JSONResponse({"error": "Provide at least 2 book_ids and a topic", "code": "ERROR"}, status_code=400)
+
+    prompt, model = _build_book_comparison_prompt(book_ids, topic)
     res = call_gemini_interactions_api(prompt=prompt, model=model)
     return {"comparison": res.get("output_text", ""), "model": res.get("model", model)}
+
+
+@app.post("/api/gemini/compare/stream")
+async def api_gemini_compare_stream(request: Request):
+    data = await _read_json_body(request)
+    book_ids = [_require_valid_book_id(bid) for bid in (data.get("book_ids") or [])[:3]]
+    topic = (data.get("topic") or "").strip()
+    if len(book_ids) < 2 or not topic:
+        return JSONResponse({"error": "Provide at least 2 book_ids and a topic", "code": "ERROR"}, status_code=400)
+
+    prompt, model = await asyncio.to_thread(_build_book_comparison_prompt, book_ids, topic)
+
+    def _event_gen():
+        try:
+            final_res = None
+            for ev_type, payload in stream_gemini_interactions_api(prompt=prompt, model=model):
+                if ev_type == "delta":
+                    yield f"data: {json.dumps({'type': 'delta', 'text': payload}, ensure_ascii=False)}\n\n"
+                elif ev_type == "done":
+                    final_res = payload
+            if final_res is not None:
+                text = (final_res.get("output_text") or "").strip()
+                if not text:
+                    raise RuntimeError("Gemini returned an empty response. Please try again or switch models in Settings.")
+                yield f"data: {json.dumps({'type': 'done', 'comparison': text, 'model': final_res.get('model', model)}, ensure_ascii=False)}\n\n"
+        except RuntimeError as err:
+            code = "MISSING_API_KEY" if "MISSING_API_KEY" in str(err) else "ERROR"
+            msg = (
+                "Gemini API key is required. Click the Settings (Key) button in the top bar to enter your GEMINI_API_KEY."
+                if code == "MISSING_API_KEY"
+                else str(err)
+            )
+            print(f"Gemini compare stream error: {msg}", file=sys.stderr, flush=True)
+            yield f"data: {json.dumps({'type': 'error', 'error': msg, 'code': code}, ensure_ascii=False)}\n\n"
+        except Exception as exc:
+            print(f"Gemini compare stream exception: {exc}", file=sys.stderr, flush=True)
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc), 'code': 'ERROR'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/books/{book_id}/report")
