@@ -1371,8 +1371,8 @@ def api_argument_map(book_id: str, body: Optional[Dict[str, Any]] = Body(default
         return JSONResponse({"error": "Invalid chapter index", "code": "ERROR"}, status_code=400)
     ch = chapters[ch_idx]
     _, ch_text = get_chapter_plain_text(book_id, ch)
-    if len(ch_text) > 50000:
-        ch_text = ch_text[:50000] + "\n...[truncated]..."
+    if len(ch_text) > 250000:
+        ch_text = ch_text[:250000] + "\n...[truncated]..."
 
     model = get_setting("gemini_model", "gemini-4-hydrogen")
     prompt = (
@@ -1621,7 +1621,8 @@ def _build_gemini_chat_context(book_id: str, body: dict):
     if selected_text:
         context_blocks.append(f'=== SELECTED PASSAGE ===\n"{selected_text}"')
     if scope in ("chapter", "book") and ch_text:
-        context_blocks.append(f"=== CURRENT CHAPTER TEXT ({ch_title}) ===\n{ch_text[:24000]}")
+        ch_slice = ch_text[:250000] + ("\n...[truncated]..." if len(ch_text) > 250000 else "")
+        context_blocks.append(f"=== CURRENT CHAPTER TEXT ({ch_title}) ===\n{ch_slice}")
     if scope == "book" and (question or selected_text):
         search_q = f"{question} {selected_text[:200]}".strip()
         matches = search_book_passages_fts(book_id, search_q, max_results=6)
