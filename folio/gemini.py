@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from typing import Iterator, Optional, Tuple
 
@@ -28,16 +29,62 @@ def _get_gemini_client() -> httpx.Client:
 
 
 def _extract_text_from_interaction(resp_json: dict) -> str:
-    output_text = resp_json.get("output_text") or ""
+    if not isinstance(resp_json, dict):
+        return ""
+    target = resp_json
+    if isinstance(resp_json.get("interaction"), dict):
+        target = resp_json["interaction"]
+
+    output_text = target.get("output_text") or ""
     if output_text:
-        return output_text
+        return str(output_text).strip()
+
     texts = []
-    for step in resp_json.get("steps") or []:
+    for step in target.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
         if step.get("type") == "model_output":
             for part in step.get("content") or []:
-                if part.get("type") == "text" and part.get("text"):
-                    texts.append(part["text"])
+                if not isinstance(part, dict):
+                    continue
+                part_type = (part.get("type") or "").lower()
+                if part_type in ("", "text") and part.get("text"):
+                    texts.append(str(part["text"]))
+    if texts:
+        return "".join(texts).strip()
+
+    for output in target.get("outputs") or []:
+        if not isinstance(output, dict):
+            continue
+        out_type = (output.get("type") or "").lower()
+        if out_type in ("", "text") and output.get("text"):
+            texts.append(str(output["text"]))
     return "".join(texts).strip()
+
+
+def _extract_interaction_error(obj: dict, sse_event_name: str = "") -> str:
+    """Returns a non-empty error string if an interaction or SSE event reports an error or failed status."""
+    if not isinstance(obj, dict):
+        return ""
+    ev_type = (obj.get("event_type") or sse_event_name or "").lower()
+    err = obj.get("error")
+    if not err and isinstance(obj.get("interaction"), dict):
+        err = obj["interaction"].get("error")
+    if err:
+        if isinstance(err, dict):
+            code = err.get("code") or ""
+            msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+            return f"{code}: {msg}".strip(": ")
+        return str(err)
+    if ev_type in ("error", "interaction.failed", "interaction.cancelled", "interaction.incomplete"):
+        return f"stream event {ev_type}"
+
+    status = (obj.get("status") or "").lower()
+    if not status and isinstance(obj.get("interaction"), dict):
+        status = (obj["interaction"].get("status") or "").lower()
+    if status in ("failed", "cancelled", "incomplete"):
+        return f"interaction status {status}"
+    return ""
 
 
 _RETIRED_MODEL_REMAP = {
@@ -90,7 +137,19 @@ def call_gemini_interactions_api(
             timeout=90.0,
         )
         if resp.status_code == 200:
-            resp_json = resp.json()
+            cand_json = resp.json()
+            cand_err = _extract_interaction_error(cand_json)
+            cand_text = _extract_text_from_interaction(cand_json)
+            if cand_err or not cand_text:
+                reason = cand_err or f"empty output (status={cand_json.get('status', 'unknown')})"
+                print(
+                    f"Gemini non-stream fallback from {candidate_model}: {reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                last_err = f"Gemini ({candidate_model}): {reason}"
+                continue
+            resp_json = cand_json
             used_model = candidate_model
             break
         if active_prev_id and resp.status_code in (400, 404) and "interaction" in resp.text.lower():
@@ -104,7 +163,19 @@ def call_gemini_interactions_api(
                 timeout=90.0,
             )
             if resp.status_code == 200:
-                resp_json = resp.json()
+                cand_json = resp.json()
+                cand_err = _extract_interaction_error(cand_json)
+                cand_text = _extract_text_from_interaction(cand_json)
+                if cand_err or not cand_text:
+                    reason = cand_err or f"empty output (status={cand_json.get('status', 'unknown')})"
+                    print(
+                        f"Gemini non-stream retry fallback from {candidate_model}: {reason}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_err = f"Gemini ({candidate_model}): {reason}"
+                    continue
+                resp_json = cand_json
                 used_model = candidate_model
                 break
         last_err = f"Gemini API error ({resp.status_code}): {resp.text}"
@@ -126,7 +197,7 @@ def call_gemini_interactions_api(
 
 def _extract_stream_delta(event_obj: dict) -> Tuple[str, str]:
     """Extracts (delta_text, interaction_id) from a Gemini Interactions SSE JSON payload."""
-    inter_id = event_obj.get("id") or ""
+    inter_id = event_obj.get("id") or event_obj.get("interaction_id") or ""
     if not inter_id and isinstance(event_obj.get("interaction"), dict):
         inter_id = event_obj["interaction"].get("id") or ""
 
@@ -136,17 +207,22 @@ def _extract_stream_delta(event_obj: dict) -> Tuple[str, str]:
     if isinstance(delta, str) and delta:
         return delta, inter_id
     if isinstance(delta, dict):
+        delta_type = (delta.get("type") or "").lower()
+        if "thought" in delta_type:
+            return "", inter_id
         if delta.get("text"):
             return str(delta["text"]), inter_id
         if isinstance(delta.get("content"), list):
-            parts = [p.get("text", "") for p in delta["content"] if isinstance(p, dict) and p.get("text")]
+            parts = [
+                str(p["text"])
+                for p in delta["content"]
+                if isinstance(p, dict)
+                and p.get("text")
+                and "thought" not in (p.get("type") or "").lower()
+            ]
             if parts:
                 return "".join(parts), inter_id
 
-    # 2) {"output_text": "..."} or {"steps": [...]}
-    txt = _extract_text_from_interaction(event_obj)
-    if txt:
-        return txt, inter_id
     return "", inter_id
 
 
@@ -210,9 +286,18 @@ def stream_gemini_interactions_api(
                 ctype = (resp.headers.get("content-type") or "").lower()
                 if "text/event-stream" not in ctype:
                     raw_json = json.loads(resp.read().decode("utf-8"))
+                    non_sse_err = _extract_interaction_error(raw_json)
                     full_text = _extract_text_from_interaction(raw_json)
-                    if full_text:
-                        yield ("delta", full_text)
+                    if non_sse_err or not full_text:
+                        reason = non_sse_err or f"empty output (status={raw_json.get('status', 'unknown')})"
+                        print(
+                            f"Gemini stream (non-SSE) fallback from {candidate_model}: {reason}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        last_err = f"Gemini ({candidate_model}): {reason}"
+                        continue
+                    yield ("delta", full_text)
                     yield (
                         "done",
                         {
@@ -228,8 +313,18 @@ def stream_gemini_interactions_api(
                 collected = []
                 collected_len = 0
                 inter_id = ""
+                stream_error = ""
+                completed_obj = None
+                sse_event_name = ""
+                seen_events = []
                 for line in resp.iter_lines():
-                    if not line or not line.startswith("data:"):
+                    if not line:
+                        sse_event_name = ""
+                        continue
+                    if line.startswith("event:"):
+                        sse_event_name = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
                         continue
                     payload_str = line[5:].strip()
                     if not payload_str or payload_str == "[DONE]":
@@ -238,6 +333,22 @@ def stream_gemini_interactions_api(
                         ev = json.loads(payload_str)
                     except Exception:
                         continue
+                    ev_type = ev.get("event_type") or sse_event_name or ""
+                    if ev_type and (not seen_events or seen_events[-1] != ev_type):
+                        seen_events.append(ev_type)
+
+                    err_msg = _extract_interaction_error(ev, sse_event_name)
+                    if err_msg:
+                        stream_error = err_msg
+                        break
+
+                    if isinstance(ev.get("interaction"), dict):
+                        inter_obj = ev["interaction"]
+                        if ev_type == "interaction.completed" or inter_obj.get("steps") or inter_obj.get("outputs") or inter_obj.get("output_text"):
+                            completed_obj = inter_obj
+                    elif not ev.get("delta") and (ev.get("steps") or ev.get("outputs") or ev.get("output_text")):
+                        completed_obj = ev
+
                     chunk, found_id = _extract_stream_delta(ev)
                     if found_id:
                         inter_id = found_id
@@ -249,7 +360,38 @@ def stream_gemini_interactions_api(
                         collected_len += len(chunk)
                         yield ("delta", chunk)
 
+                if not collected and completed_obj is not None and not stream_error:
+                    fallback_txt = _extract_text_from_interaction(completed_obj)
+                    if fallback_txt:
+                        collected.append(fallback_txt)
+                        collected_len += len(fallback_txt)
+                        yield ("delta", fallback_txt)
+
                 full_text = "".join(collected).strip()
+                if stream_error and not full_text:
+                    print(
+                        f"Gemini stream error on {candidate_model} (events={seen_events[-8:]}): {stream_error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_err = f"Gemini ({candidate_model}): {stream_error}"
+                    continue
+                if not full_text:
+                    print(
+                        f"Gemini stream returned empty text on {candidate_model} (events={seen_events[-8:]})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    last_err = f"Gemini ({candidate_model}) returned an empty response."
+                    continue
+
+                if stream_error:
+                    print(
+                        f"Gemini stream ended with error after partial output on {candidate_model}: {stream_error}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
                 yield (
                     "done",
                     {
@@ -257,7 +399,7 @@ def stream_gemini_interactions_api(
                         "status": "completed",
                         "output_text": full_text,
                         "model": candidate_model,
-                        "usage": {},
+                        "usage": (completed_obj.get("usage", {}) if isinstance(completed_obj, dict) else {}),
                     },
                 )
                 return

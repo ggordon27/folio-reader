@@ -1739,6 +1739,8 @@ async def api_book_gemini_stream(book_id: str, request: Request):
                 elif ev_type == "done":
                     final_res = payload
             if final_res is not None:
+                if not (final_res.get("output_text") or "").strip():
+                    raise RuntimeError("Gemini returned an empty response. Please try again or switch models in Settings.")
                 saved = _save_gemini_chat_turn(book_id, ctx, final_res)
                 yield f"data: {json.dumps({'type': 'done', **saved}, ensure_ascii=False)}\n\n"
         except RuntimeError as err:
@@ -1782,6 +1784,11 @@ def api_book_gemini(book_id: str, body: Optional[Dict[str, Any]] = Body(default=
                 status_code=401,
             )
         raise
+    if not (gem_res.get("output_text") or "").strip():
+        return JSONResponse(
+            {"error": "Gemini returned an empty response. Please try again or switch models in Settings."},
+            status_code=502,
+        )
     return _save_gemini_chat_turn(book_id, ctx, gem_res)
 
 
