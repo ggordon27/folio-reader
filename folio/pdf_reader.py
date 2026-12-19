@@ -260,6 +260,14 @@ _JUNK_PDF_TITLE_RE = re.compile(
     r"^(?:microsoft\s+word|untitled|adobe|cambridge\s+core|project\s+muse|jstor|doi:|http|p\d+|ch\d+|full\s+text|index|typeset\b|quarkxpress|indesign|framemaker|acrobat|dvips|latex\b)",
     re.IGNORECASE,
 )
+_JUNK_PDF_TITLE_CONTENT_RE = re.compile(
+    r"(?:https?://|www\.|lccn\.loc\.gov|catalog\.loc\.gov|lc\s+record\s+available|cataloging-in-publication|typeface\s+for\s+the\s+latin|all\s+rights\s+reserved|editorial\s+board|\bissn\s+\d{4}[-\u2010-\u2015]\d{3}[\dxX]|\bisbn\s+97[89])",
+    re.IGNORECASE,
+)
+_JUNK_PDF_AUTHOR_RE = re.compile(
+    r"(?:https?://|www\.|brill[-\u2010-\u2015]?typeface|typeface|\bissn\b|\bisbn\b|\bdoi\b|editorial\s+board|catalog\.loc\.gov|lccn\.loc\.gov)",
+    re.IGNORECASE,
+)
 _JUNK_FILE_EXT_RE = re.compile(
     r"\.(?:pdf|dvi|ps|eps|tex|doc|docx|indd|qxd|qxp|fm|rtf|txt|html?|xml|pm6|p65|ai|pages|odt)$",
     re.IGNORECASE,
@@ -274,17 +282,25 @@ def _is_usable_title(t: str) -> bool:
     s = _clean_line(t)
     if len(s) < 3 or len(s) > 260:
         return False
-    if _JUNK_FILE_EXT_RE.search(s) or _JUNK_PDF_TITLE_RE.match(s):
+    if _JUNK_FILE_EXT_RE.search(s) or _JUNK_PDF_TITLE_RE.match(s) or _JUNK_PDF_TITLE_CONTENT_RE.search(s):
         return False
     return True
 
 
 def is_junk_pdf_title(t: str) -> bool:
-    """Returns True if a stored PDF title looks like an auto-generated junk/typesetter filename."""
+    """Returns True if a stored PDF title looks like an auto-generated junk/typesetter/boilerplate string."""
     s = _clean_line(t)
     if not s:
         return True
     return not _is_usable_title(s)
+
+
+def is_junk_pdf_author(a: str) -> bool:
+    """Returns True if a stored PDF author looks like boilerplate, a URL, or an ISSN/typeface notice."""
+    s = _clean_line(a)
+    if not s:
+        return False
+    return bool(_JUNK_PDF_AUTHOR_RE.search(s))
 
 
 _CROSSREF_LOCK = threading.Lock()
@@ -402,7 +418,7 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
             a_part = re.sub(r"^(?:by|edited\s+by)\s+", "", a_part.strip(), flags=re.IGNORECASE).strip(" ,.;")
             if _is_usable_title(t_part):
                 title = _format_toc_title(t_part) if t_part.isupper() else t_part
-            if a_part and len(a_part) <= 120:
+            if a_part and len(a_part) <= 120 and not is_junk_pdf_author(a_part):
                 author = a_part
 
         # 2. Classic pre-RDA CIP:
@@ -416,10 +432,15 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
                 (i for i, l in enumerate(raw_lines) if re.search(r"Cataloging-in-Publication\s+Data", l, re.IGNORECASE)),
                 -1,
             )
-            if cip_idx >= 0:
+            # Skip online-only pointers like "The Library of Congress Cataloging-in-Publication Data is available online at https://catalog.loc.gov"
+            if cip_idx >= 0 and not re.search(r"(?:available\s+online|available\s+at\s+https?://|catalog\.loc\.gov)", raw_lines[cip_idx], re.IGNORECASE):
                 cip_body: List[str] = []
                 for l in raw_lines[cip_idx + 1 : cip_idx + 10]:
-                    if re.match(r"^(?:p\.\s*cm\.|pages\s+cm|Includes\s+bibliographical|ISBN\b|1\.\s)", l, re.IGNORECASE):
+                    if re.match(
+                        r"^(?:p\.\s*cm\.|pages\s+cm|Includes\s+bibliographical|ISBN\b|ISSN\b|DOI\b|LC\s+record\b|Typeface\b|Copyright\b|©|Printed\s+in\b|1\.\s)",
+                        l,
+                        re.IGNORECASE,
+                    ) or re.search(r"(?:https?://|catalog\.loc\.gov|lccn\.loc\.gov)", l, re.IGNORECASE):
                         break
                     cip_body.append(l)
                 if cip_body:
@@ -434,13 +455,13 @@ def _extract_loc_cip_metadata(front_texts: List[str]) -> Tuple[str, str, str, st
                             author = _clean_line(f"{m_auth_line.group(2)} {m_auth_line.group(1)}").strip(" ,.;")
                         start_t_idx = 1
                     title_blob = _clean_line(" ".join(cip_body[start_t_idx:]))
-                    if "/" in title_blob:
+                    if "/" in title_blob and not re.search(r"(?:https?://|\.[a-z]{2,4}/)", title_blob, re.IGNORECASE):
                         t_part, a_part = title_blob.rsplit("/", 1)
                         t_part = re.sub(r"\s*:\s*", ": ", t_part.strip()).rstrip(" .")
                         a_part = re.sub(r"^(?:by|edited\s+by)\s+", "", a_part.strip(), flags=re.IGNORECASE).strip(" ,.;")
                         if _is_usable_title(t_part):
                             title = _format_toc_title(t_part) if t_part.isupper() else t_part
-                        if a_part and len(a_part) <= 120:
+                        if a_part and len(a_part) <= 120 and not is_junk_pdf_author(a_part):
                             author = a_part
                     elif _is_usable_title(title_blob.rstrip(" .")):
                         t_part = re.sub(r"\s*:\s*", ": ", title_blob.rstrip(" ."))
@@ -492,7 +513,7 @@ def _extract_title_page_heuristic(doc: fitz.Document, start_idx: int = 0) -> Tup
     for idx in range(start_idx, end_idx):
         page = doc[idx]
         txt = page.get_text("text") or ""
-        if _COVER_SHEET_RE.search(txt[:800]) or len(txt.strip()) < 15:
+        if _COVER_SHEET_RE.search(txt[:800]) or re.search(r"\bEditorial\s+Board\b", txt[:600], re.IGNORECASE) or len(txt.strip()) < 15:
             continue
         lines_meta: List[Tuple[float, str]] = []
         for b in page.get_text("dict").get("blocks", []):
@@ -558,7 +579,7 @@ def extract_pdf_biblio_and_cover(
 
         doi_found = ""
         cr_info: dict = {}
-        for blob in [meta.get("subject") or "", meta.get("keywords") or ""] + front_texts[:3]:
+        for blob in [meta.get("subject") or "", meta.get("keywords") or ""] + front_texts[:6]:
             m = _DOI_RE.search(blob)
             if m:
                 doi_found = m.group(1).rstrip(".,;:) ]")

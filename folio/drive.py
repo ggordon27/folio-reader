@@ -56,6 +56,7 @@ from .pdf_reader import (
     clean_pdf_display_title,
     compile_local_chapters_with_booktool,
     extract_pdf_biblio_and_cover,
+    is_junk_pdf_author,
     is_junk_pdf_title,
     parse_pdf_file,
 )
@@ -500,10 +501,13 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
                     fb_title, fb_author_from_name = clean_pdf_display_title(book.get("name") or "")
                 else:
                     fb_title, fb_author_from_name = raw_fb_title, ""
+                raw_fb_author = book.get("author") or ""
+                if is_junk_pdf_author(raw_fb_author):
+                    raw_fb_author = ""
                 manifest, chapter_plain_texts, cover_bytes = parse_pdf_file(
                     pdf_file,
                     fallback_title=fb_title,
-                    fallback_author=book.get("author") or fb_author_from_name or "",
+                    fallback_author=raw_fb_author or fb_author_from_name or "",
                 )
                 has_cov = 0
                 if cover_bytes and save_cover_thumbnail(book_id, cover_bytes, "cover.jpg"):
@@ -1249,7 +1253,7 @@ def start_background_metadata_enrichment(limit: int = 5000, format_filter: str =
                 if not pdf_src:
                     return
                 fb_title = cur_title
-                fb_author = cur_author
+                fb_author = "" if is_junk_pdf_author(cur_author) else cur_author
                 if is_junk_pdf_title(fb_title):
                     fb_title, name_auth = clean_pdf_display_title(cur_name or "")
                     if not fb_author and name_auth:

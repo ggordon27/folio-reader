@@ -410,6 +410,30 @@ def init_db():
                     conn.executemany("UPDATE books SET meta_verified = 0 WHERE id = ?", [(bid,) for bid in junk_ids])
                 conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('pdf_junk_title_repair_v1', '1')")
 
+            # One-time repair v2: immediately reset Brill/CIP boilerplate titles & authors (e.g. "lc record available at https...")
+            # so deduplicate_books() stops collapsing distinct books, and queue them for clean CrossRef/title-page re-enrichment.
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'pdf_junk_title_repair_v2'").fetchone():
+                from .pdf_reader import clean_pdf_display_title, is_junk_pdf_author, is_junk_pdf_title
+
+                pdf_rows = conn.execute(
+                    "SELECT id, COALESCE(name, '') AS name, COALESCE(title, '') AS title, COALESCE(author, '') AS author FROM books WHERE COALESCE(format, 'epub') = 'pdf'"
+                ).fetchall()
+                repairs = []
+                for r in pdf_rows:
+                    bad_t = is_junk_pdf_title(r["title"])
+                    bad_a = is_junk_pdf_author(r["author"])
+                    if bad_t or bad_a:
+                        clean_t, clean_a = clean_pdf_display_title(r["name"])
+                        new_t = clean_t if bad_t else r["title"]
+                        new_a = clean_a if bad_a else r["author"]
+                        repairs.append((new_t, new_a, r["id"]))
+                if repairs:
+                    conn.executemany(
+                        "UPDATE books SET title = ?, author = ?, meta_verified = 0 WHERE id = ?",
+                        repairs,
+                    )
+                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('pdf_junk_title_repair_v2', '1')")
+
             # Secondary indexes
             conn.executescript(
                 """

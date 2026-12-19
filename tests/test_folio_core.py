@@ -259,6 +259,38 @@ class FolioCoreTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["delta", "delta", "done"])
         self.assertIn("Both authors analyze energy.", events[-1]["comparison"])
 
+    def test_brill_online_cip_not_parsed_as_title_or_author(self):
+        from folio.pdf_reader import (
+            _extract_loc_cip_metadata,
+            is_junk_pdf_author,
+            is_junk_pdf_title,
+        )
+
+        brill_copyright_page = (
+            "The Library of Congress Cataloging-in-Publication Data is available online at https://catalog.loc.gov\n"
+            "lc record available at https://lccn.loc.gov/2024047049\n"
+            "Typeface for the Latin, Greek, and Cyrillic scripts: “Brill”. See and download: brill.com/brill-typeface.\n"
+            "issn 1570-1522\n"
+            "isbn 978-90-04-71381-9 (hardback)\n"
+            "doi 10.1163/9789004713826\n"
+            "Copyright 2025 by Andrés Saenz de Sicilia. Published by Koninklijke Brill bv, Leiden, The Netherlands.\n"
+        )
+        title, author, publisher, pub_year, isbn, _ = _extract_loc_cip_metadata([brill_copyright_page])
+        self.assertEqual(title, "")
+        self.assertEqual(author, "")
+        self.assertEqual(publisher, "Brill")
+        self.assertEqual(pub_year, "2025")
+        self.assertEqual(isbn, "9789004713819")
+
+        self.assertTrue(
+            is_junk_pdf_title(
+                'lc record available at https: //lccn.loc.gov/2024047049 Typeface for the Latin, Greek, and Cyrillic scripts: “Brill”. See and download: brill.com'
+            )
+        )
+        self.assertTrue(is_junk_pdf_author("brill\u2011typeface. issn 1570-1522"))
+        self.assertFalse(is_junk_pdf_title("Subsumption in Kant, Hegel and Marx"))
+        self.assertFalse(is_junk_pdf_author("Andrés Saenz de Sicilia"))
+
 
 if __name__ == "__main__":
     unittest.main()
