@@ -7,7 +7,8 @@
   "applications": {
     "zotero": {
       "id": "folio-bridge@folio.local",
-      "strict_min_version": "7.0",
+      "update_url": "https://folio-reader-production-8032de0b.up.railway.app/zotero-updates.json",
+      "strict_min_version": "6.999",
       "strict_max_version": "11.*"
     }
   }
