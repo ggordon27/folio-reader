@@ -220,6 +220,11 @@ def get_all_books() -> list:
                    COALESCE(b.format, 'epub') AS format,
                    COALESCE(b.pdf_category, '') AS pdf_category,
                    COALESCE(b.page_count, 0) AS page_count,
+                   COALESCE(b.zotero_key, '') AS zotero_key,
+                   COALESCE(b.zotero_tags, '[]') AS zotero_tags,
+                   COALESCE(b.zotero_note_key, '') AS zotero_note_key,
+                   COALESCE(b.zotero_synced_at, '') AS zotero_synced_at,
+                   COALESCE(b.local_path, '') AS local_path,
                    COALESCE(ac.cnt, 0) AS annotation_count
             FROM books b
             LEFT JOIN (
@@ -242,6 +247,11 @@ def get_all_books() -> list:
                 d["tags"] = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags)
             except Exception:
                 d["tags"] = []
+            raw_ztags = d.get("zotero_tags") or "[]"
+            try:
+                d["zotero_tags"] = json.loads(raw_ztags) if isinstance(raw_ztags, str) else list(raw_ztags)
+            except Exception:
+                d["zotero_tags"] = []
             result.append(d)
         return deduplicate_books(result)
     finally:
@@ -489,7 +499,10 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
             if not pdf_file.exists() or not book.get("manifest_json") or needs_toc_upgrade:
                 book_folder.mkdir(parents=True, exist_ok=True)
                 if not pdf_file.exists():
-                    if has_drive_oauth():
+                    local_src = Path(book.get("local_path") or "").expanduser() if book.get("local_path") else None
+                    if local_src and local_src.is_file():
+                        shutil.copy2(local_src, pdf_file)
+                    elif has_drive_oauth():
                         drive_rest_download(book_id, pdf_file)
                     else:
                         proc = run_gdrive(["readonly", "download", book_id, "--out", str(pdf_file)], timeout=180)
@@ -588,7 +601,10 @@ def ensure_book_downloaded_and_parsed(book_id: str) -> dict:
             if not epub_file.exists() or not book.get("manifest_json"):
                 book_folder.mkdir(parents=True, exist_ok=True)
                 if not epub_file.exists():
-                    if has_drive_oauth():
+                    local_src = Path(book.get("local_path") or "").expanduser() if book.get("local_path") else None
+                    if local_src and local_src.is_file():
+                        shutil.copy2(local_src, epub_file)
+                    elif has_drive_oauth():
                         drive_rest_download(book_id, epub_file)
                     else:
                         proc = run_gdrive(["readonly", "download", book_id, "--out", str(epub_file)], timeout=120)

@@ -167,6 +167,10 @@ const el = {
   btnTagPickerAdd: document.getElementById("btnTagPickerAdd"),
   btnSyncDrive: document.getElementById("btnSyncDrive"),
   syncDriveLabel: document.getElementById("syncDriveLabel"),
+  btnSyncZotero: document.getElementById("btnSyncZotero"),
+  syncZoteroLabel: document.getElementById("syncZoteroLabel"),
+  btnOpenInZotero: document.getElementById("btnOpenInZotero"),
+  btnSyncZoteroLibrary: document.getElementById("btnSyncZoteroLibrary"),
   btnExportMd: document.getElementById("btnExportMd"),
   btnExportBib: document.getElementById("btnExportBib"),
   btnExportGdoc: document.getElementById("btnExportGdoc"),
@@ -256,6 +260,15 @@ const el = {
   btnConnectDriveOAuth: document.getElementById("btnConnectDriveOAuth"),
   driveOAuthDot: document.getElementById("driveOAuthDot"),
   driveOAuthStatusText: document.getElementById("driveOAuthStatusText"),
+  zoteroStatusDot: document.getElementById("zoteroStatusDot"),
+  zoteroStatusText: document.getElementById("zoteroStatusText"),
+  inputZoteroApiKey: document.getElementById("inputZoteroApiKey"),
+  inputZoteroUserId: document.getElementById("inputZoteroUserId"),
+  btnTestZoteroKey: document.getElementById("btnTestZoteroKey"),
+  zoteroTestResult: document.getElementById("zoteroTestResult"),
+  chkZoteroAutoSync: document.getElementById("chkZoteroAutoSync"),
+  btnSettingsSyncZotero: document.getElementById("btnSettingsSyncZotero"),
+  btnSettingsFullSyncZotero: document.getElementById("btnSettingsFullSyncZotero"),
   inputFolioPasscode: document.getElementById("inputFolioPasscode"),
   cacheStatsText: document.getElementById("cacheStatsText"),
   btnPruneCache: document.getElementById("btnPruneCache"),
@@ -400,8 +413,38 @@ async function loadStatus() {
     if (el.inputGoogleClientId && data.google_client_id && !el.inputGoogleClientId.value) {
       el.inputGoogleClientId.value = data.google_client_id;
     }
+    if (data.zotero) {
+      updateZoteroStatusUI(data.zotero);
+    }
   } catch (e) {
     console.error("Status check error:", e);
+  }
+}
+
+function updateZoteroStatusUI(z) {
+  if (!z) return;
+  const connected = Boolean(z.connected);
+  if (el.zoteroStatusDot) {
+    el.zoteroStatusDot.classList.toggle("online", connected);
+  }
+  if (el.zoteroStatusText) {
+    if (z.web_api_configured) {
+      const who = z.zotero_username ? `${z.zotero_username} (#${z.zotero_user_id})` : `User #${z.zotero_user_id}`;
+      el.zoteroStatusText.textContent = `Connected via Zotero Web API (${who}) · ${z.linked_books_count || 0} linked`;
+    } else if (z.local_connected) {
+      el.zoteroStatusText.textContent = `Connected to local Zotero Desktop · ${z.linked_books_count || 0} linked`;
+    } else {
+      el.zoteroStatusText.textContent = "Not connected — paste your Zotero API key below";
+    }
+  }
+  if (el.inputZoteroApiKey && z.zotero_key_masked) {
+    el.inputZoteroApiKey.placeholder = `Current key: ${z.zotero_key_masked} (enter new to replace)`;
+  }
+  if (el.inputZoteroUserId && z.zotero_user_id && !el.inputZoteroUserId.value) {
+    el.inputZoteroUserId.value = z.zotero_user_id;
+  }
+  if (el.chkZoteroAutoSync && typeof z.zotero_auto_sync === "boolean") {
+    el.chkZoteroAutoSync.checked = z.zotero_auto_sync;
   }
 }
 
@@ -429,6 +472,15 @@ async function saveSettings() {
   if (el.inputFolioPasscode && el.inputFolioPasscode.value.trim()) {
     payload.folio_passcode = el.inputFolioPasscode.value.trim();
   }
+  if (el.inputZoteroUserId) {
+    payload.zotero_user_id = el.inputZoteroUserId.value.trim();
+  }
+  if (el.inputZoteroApiKey && el.inputZoteroApiKey.value.trim()) {
+    payload.zotero_api_key = el.inputZoteroApiKey.value.trim();
+  }
+  if (el.chkZoteroAutoSync) {
+    payload.zotero_auto_sync = Boolean(el.chkZoteroAutoSync.checked);
+  }
 
   const res = await fetch("/api/settings", {
     method: "POST",
@@ -445,7 +497,9 @@ async function saveSettings() {
   el.inputGeminiKey.value = "";
   if (el.inputGoogleClientSecret) el.inputGoogleClientSecret.value = "";
   if (el.inputFolioPasscode) el.inputFolioPasscode.value = "";
+  if (el.inputZoteroApiKey) el.inputZoteroApiKey.value = "";
   updateStatusUI(data.gemini_key_masked);
+  if (data.zotero) updateZoteroStatusUI(data.zotero);
   if (el.driveOAuthDot) {
     el.driveOAuthDot.classList.toggle("online", Boolean(data.drive_oauth_connected));
   }
@@ -626,11 +680,26 @@ const PRESET_TAGS = [
   "Fiction",
 ];
 
+function getAllBookTags(book) {
+  const seen = new Set();
+  const out = [];
+  for (const t of [...(book?.tags || []), ...(book?.zotero_tags || [])]) {
+    const s = String(t || "").trim();
+    if (!s) continue;
+    const lk = s.toLowerCase();
+    if (!seen.has(lk)) {
+      seen.add(lk);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 function populateTagDropdown() {
   if (!el.libraryTagSelect) return;
   const tagCounts = {};
   for (const b of state.books) {
-    for (const t of b.tags || []) {
+    for (const t of getAllBookTags(b)) {
       tagCounts[t] = (tagCounts[t] || 0) + 1;
     }
   }
@@ -639,7 +708,7 @@ function populateTagDropdown() {
   );
   const current = state.tagFilter;
   el.libraryTagSelect.innerHTML =
-    `<option value="">All Collections</option>` +
+    `<option value="">All Tags &amp; Collections</option>` +
     allTags
       .map((t) => `<option value="${escapeHtml(t)}">${escapeHtml(t)} (${tagCounts[t] || 0})</option>`)
       .join("");
@@ -846,7 +915,7 @@ function renderLibraryGrid() {
     if (folderFilter && (b.folder_path || "") !== folderFilter) {
       return false;
     }
-    if (tagFilter && !(b.tags || []).includes(tagFilter)) {
+    if (tagFilter && !getAllBookTags(b).some((t) => t.toLowerCase() === tagFilter.toLowerCase())) {
       return false;
     }
     if (!q) return true;
@@ -855,7 +924,7 @@ function renderLibraryGrid() {
     const nameNorm = nameStr.replace(/[-_]/g, " ");
     const authorStr = (b.author || "").toLowerCase();
     const folderStr = (b.folder_path || "").toLowerCase();
-    const tagsStr = (b.tags || []).join(" ").toLowerCase();
+    const tagsStr = getAllBookTags(b).join(" ").toLowerCase();
     return (
       titleStr.includes(q) ||
       titleStr.includes(qNorm) ||
@@ -907,11 +976,25 @@ function renderLibraryGrid() {
             : "";
         const annCount = book.annotation_count || 0;
         const bookTags = Array.isArray(book.tags) ? book.tags : [];
-        const tagsHtml = bookTags
-          .map(
-            (t) => `<span class="book-tag-pill">${escapeHtml(t)}<button type="button" class="btn-rm-tag" data-book-id="${escapeHtml(book.id)}" data-tag="${escapeHtml(t)}" title="Remove tag">×</button></span>`
-          )
-          .join("");
+        const zoteroTags = Array.isArray(book.zotero_tags) ? book.zotero_tags : [];
+        const manualLower = new Set(bookTags.map((t) => String(t).toLowerCase()));
+        const uniqueZTags = zoteroTags.filter((t) => !manualLower.has(String(t).toLowerCase()));
+        const visibleZTags = uniqueZTags.slice(0, 6);
+        const hiddenZCount = Math.max(0, uniqueZTags.length - visibleZTags.length);
+        const tagsHtml =
+          bookTags
+            .map(
+              (t) => `<span class="book-tag-pill">${escapeHtml(t)}<button type="button" class="btn-rm-tag" data-book-id="${escapeHtml(book.id)}" data-tag="${escapeHtml(t)}" title="Remove tag">×</button></span>`
+            )
+            .join("") +
+          visibleZTags
+            .map(
+              (t) => `<span class="book-tag-pill zotero-tag" data-filter-tag="${escapeHtml(t)}" title="Zotero tag — click to filter"><span class="z-mark">Z</span>${escapeHtml(t)}</span>`
+            )
+            .join("") +
+          (hiddenZCount > 0
+            ? `<span class="book-tag-pill zotero-tag" title="${escapeHtml(uniqueZTags.slice(6).join(", "))}">+${hiddenZCount} Z</span>`
+            : "");
 
         const prog = book.last_opened_at ? getBookProgressInfo(book) : null;
 
@@ -941,6 +1024,7 @@ function renderLibraryGrid() {
             <button type="button" class="btn-remove-book" data-remove-book="${escapeHtml(book.id)}" title="Remove from library (stays hidden on Drive sync)">×</button>
             <div class="book-badge-row">
               ${isPdf ? `<span class="badge badge-pdf">${escapeHtml(pdfCatLabel)}</span>` : ""}
+              ${book.zotero_key ? `<span class="badge badge-zotero" title="Linked to Zotero item ${escapeHtml(book.zotero_key)}">Z</span>` : ""}
               ${book.downloaded ? `<span class="badge badge-downloaded">Cached</span>` : `<span class="badge">On Drive</span>`}
               ${annCount > 0 ? `<span class="badge">🖍️ ${annCount}</span>` : ""}
             </div>
@@ -1091,6 +1175,9 @@ async function openBook(bookId, opts = {}) {
     }
 
     state.activeBook = book;
+    if (el.btnOpenInZotero) {
+      el.btnOpenInZotero.classList.toggle("hidden", !book.zotero_key);
+    }
     updatePinOfflineButton(bookId);
     state.endnoteDocCache = {};
     state.annotations = book.annotations || [];
@@ -3144,6 +3231,16 @@ function initEventListeners() {
       const book = state.books.find((b) => b.id === bid);
       const nextTags = (book?.tags || []).filter((t) => t !== tag);
       updateBookTags(bid, nextTags);
+      return;
+    }
+    const zTagPill = e.target.closest("[data-filter-tag]");
+    if (zTagPill) {
+      e.stopPropagation();
+      const tag = zTagPill.dataset.filterTag;
+      state.tagFilter = state.tagFilter === tag ? "" : tag;
+      if (el.libraryTagSelect) el.libraryTagSelect.value = state.tagFilter;
+      state.displayLimit = 120;
+      renderLibraryGrid();
       return;
     }
     const card = e.target.closest(".book-card, .library-list-row");
@@ -5241,4 +5338,164 @@ function initOfflineSupport() {
   }
   setLibraryFormat(state.libraryFormat, { skipAutoSync: true });
   await fetchBooks(false);
+  await handleZoteroAndDeepLinkParams();
 })();
+
+// --- Zotero Integration Frontend Handlers ---
+
+async function syncZoteroLibraryFromUI(fullSync = false) {
+  const btns = [el.btnSyncZoteroLibrary, el.btnSettingsSyncZotero, el.btnSettingsFullSyncZotero].filter(Boolean);
+  btns.forEach((b) => (b.disabled = true));
+  const origText = el.btnSyncZoteroLibrary?.textContent;
+  if (el.btnSyncZoteroLibrary) el.btnSyncZoteroLibrary.textContent = "📚 Syncing Zotero...";
+  showToast(fullSync ? "Scanning full Zotero library & tags..." : "Syncing Zotero tags & links...");
+  try {
+    const startRes = await fetch(`/api/zotero/sync?background=true${fullSync ? "&full=true" : ""}`, { method: "POST" });
+    const startData = await startRes.json();
+    if (!startRes.ok || startData.error) throw new Error(startData.error || startRes.statusText);
+
+    // Poll background progress until done so large 30k+ item libraries never hit proxy timeouts
+    let doneData = null;
+    while (true) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const pRes = await fetch("/api/zotero/sync/status");
+      const p = await pRes.json();
+      if (p.running) {
+        if (el.btnSyncZoteroLibrary) {
+          if (p.phase === "matching") {
+            el.btnSyncZoteroLibrary.textContent = "📚 Matching books...";
+          } else if (p.total > 0) {
+            el.btnSyncZoteroLibrary.textContent = `📚 Zotero ${p.fetched.toLocaleString()}/${p.total.toLocaleString()}...`;
+          }
+        }
+        continue;
+      }
+      if (p.phase === "error" || p.error) {
+        throw new Error(p.error || "Zotero sync failed");
+      }
+      doneData = p.result || {};
+      break;
+    }
+
+    await fetchBooks(false);
+    await loadStatus();
+    showToast(
+      `Zotero synced: ${doneData.matched_books || 0} matched (${doneData.newly_linked || 0} new), ${doneData.tags_updated || 0} books updated with tags.`
+    );
+  } catch (e) {
+    showToast(`Zotero sync failed: ${e.message}`);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+    if (el.btnSyncZoteroLibrary && origText) el.btnSyncZoteroLibrary.textContent = origText;
+  }
+}
+
+async function syncActiveBookToZotero() {
+  if (!state.activeBook) return;
+  const orig = el.syncZoteroLabel?.textContent || "Sync Notes to Zotero";
+  if (el.syncZoteroLabel) el.syncZoteroLabel.textContent = "Syncing to Zotero...";
+  if (el.btnSyncZotero) el.btnSyncZotero.disabled = true;
+  try {
+    const res = await fetch(`/api/books/${encodeURIComponent(state.activeBook.id)}/sync-zotero`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || res.statusText);
+    state.activeBook.zotero_note_key = data.note_key || state.activeBook.zotero_note_key;
+    showToast(
+      `Reading notes ${data.action || "synced"} in Zotero (${data.annotation_count} highlights).`
+    );
+  } catch (e) {
+    showToast(`Zotero note sync failed: ${e.message}`);
+  } finally {
+    if (el.syncZoteroLabel) el.syncZoteroLabel.textContent = orig;
+    if (el.btnSyncZotero) el.btnSyncZotero.disabled = false;
+  }
+}
+
+async function testZoteroKeyFromSettings() {
+  if (!el.zoteroTestResult) return;
+  const rawKey = (el.inputZoteroApiKey?.value || "").trim();
+  el.zoteroTestResult.className = "form-help";
+  el.zoteroTestResult.textContent = "Testing Zotero API key...";
+  el.zoteroTestResult.classList.remove("hidden");
+  if (el.btnTestZoteroKey) el.btnTestZoteroKey.disabled = true;
+  try {
+    const res = await fetch("/api/zotero/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: rawKey }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      el.zoteroTestResult.className = "form-help zotero-test-err";
+      el.zoteroTestResult.textContent = `❌ ${data.error || "Key test failed"}`;
+      return;
+    }
+    if (el.inputZoteroUserId && data.user_id) {
+      el.inputZoteroUserId.value = data.user_id;
+    }
+    if (data.warnings && data.warnings.length > 0) {
+      el.zoteroTestResult.className = "form-help zotero-test-warn";
+      el.zoteroTestResult.textContent = `⚠️ Connected as ${data.username || data.user_id} (ID: ${data.user_id}), but: ${data.warnings.join(" ")}`;
+    } else {
+      el.zoteroTestResult.className = "form-help zotero-test-ok";
+      el.zoteroTestResult.textContent = `✅ Connected as ${data.username || data.user_id} (User ID: ${data.user_id}) — Library Read & Write enabled!`;
+    }
+    await loadStatus();
+  } catch (e) {
+    el.zoteroTestResult.className = "form-help zotero-test-err";
+    el.zoteroTestResult.textContent = `❌ ${e.message}`;
+  } finally {
+    if (el.btnTestZoteroKey) el.btnTestZoteroKey.disabled = false;
+  }
+}
+
+async function handleZoteroAndDeepLinkParams() {
+  const params = new URLSearchParams(window.location.search);
+  const zkey = (params.get("zotero_key") || "").trim();
+  const bookParam = (params.get("book") || "").trim();
+
+  if (zkey) {
+    showToast("Opening item from Zotero...");
+    try {
+      const res = await fetch(`/api/zotero/open/${encodeURIComponent(zkey)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || res.statusText);
+      if (data.imported) {
+        await fetchBooks(false);
+      }
+      window.history.replaceState({}, "", "/");
+      await openBook(data.book_id);
+    } catch (e) {
+      showToast(`Could not open Zotero item: ${e.message}`);
+    }
+    return;
+  }
+
+  if (bookParam) {
+    window.history.replaceState({}, "", "/");
+    try {
+      await openBook(bookParam);
+    } catch (e) {
+      showToast(`Could not open book: ${e.message}`);
+    }
+  }
+}
+
+el.btnSyncZoteroLibrary?.addEventListener("click", () => syncZoteroLibraryFromUI(false));
+el.btnSettingsSyncZotero?.addEventListener("click", () => syncZoteroLibraryFromUI(false));
+el.btnSettingsFullSyncZotero?.addEventListener("click", () => syncZoteroLibraryFromUI(true));
+el.btnTestZoteroKey?.addEventListener("click", () => testZoteroKeyFromSettings());
+el.btnSyncZotero?.addEventListener("click", () => {
+  el.exportMenuPopover?.classList.add("hidden");
+  syncActiveBookToZotero();
+});
+el.btnOpenInZotero?.addEventListener("click", () => {
+  const zkey = state.activeBook?.zotero_key;
+  if (zkey) {
+    window.location.href = `zotero://select/library/items/${encodeURIComponent(zkey)}`;
+  }
+});

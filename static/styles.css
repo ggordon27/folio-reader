@@ -2791,3 +2791,38 @@ textarea:focus-visible,
     gap: 6px;
   }
 }
+
+/* --- Zotero Integration Pills & Badges --- */
+.book-tag-pill.zotero-tag {
+  background: rgba(204, 41, 54, 0.11);
+  border-color: rgba(204, 41, 54, 0.28);
+  color: #9f1f2a;
+  cursor: pointer;
+}
+[data-theme="dark"] .book-tag-pill.zotero-tag {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+.book-tag-pill.zotero-tag:hover {
+  background: rgba(204, 41, 54, 0.2);
+}
+.book-tag-pill.zotero-tag .z-mark {
+  font-weight: 700;
+  font-size: 9.5px;
+  opacity: 0.78;
+  margin-right: 3px;
+}
+.badge-zotero {
+  background: rgba(204, 41, 54, 0.85) !important;
+  color: #fff !important;
+}
+.zotero-test-ok {
+  color: #15803d !important;
+}
+.zotero-test-warn {
+  color: #b45309 !important;
+}
+.zotero-test-err {
+  color: #dc2626 !important;
+}

@@ -291,6 +291,99 @@ class FolioCoreTests(unittest.TestCase):
         self.assertFalse(is_junk_pdf_title("Subsumption in Kant, Hegel and Marx"))
         self.assertFalse(is_junk_pdf_author("Andrés Saenz de Sicilia"))
 
+    def test_zotero_schema_and_note_html(self):
+        from folio.db import set_setting
+        from folio.zotero import format_zotero_note_html
+
+        conn = get_db()
+        book_cols = {r["name"] for r in conn.execute("PRAGMA table_info(books)").fetchall()}
+        conn.close()
+        for col in ("zotero_key", "zotero_tags", "zotero_note_key", "zotero_synced_at", "local_path"):
+            self.assertIn(col, book_cols)
+
+        set_setting("report_b_russ", "## Synthesis\n- Energy is **socially constituted**.")
+        book = {
+            "id": "b_russ",
+            "name": "Russ - 2026 - Working Nature.epub",
+            "title": "Working Nature",
+            "author": "Daniela Russ",
+            "publisher": "Verso Books",
+            "pub_year": "2026",
+        }
+        anns = [
+            {
+                "color": "blue",
+                "chapter_title": "Introduction",
+                "page_number": "p. 14",
+                "selected_text": "Energy became a universal measure of work.",
+                "note": "Key thesis statement",
+                "gemini_response": "",
+                "tags": '["energy-history"]',
+            }
+        ]
+        html = format_zotero_note_html(book, anns, folio_base_url="https://folio.example.com")
+        self.assertIn('data-folio-book-id="b_russ"', html)
+        self.assertIn("Folio ID: b_russ", html)
+        self.assertIn("Synthesized Reading Report", html)
+        self.assertIn("<strong>socially constituted</strong>", html)
+        self.assertIn("[BLUE] Critical Points (1)", html)
+        self.assertIn("#energy-history", html)
+        self.assertIn("https://folio.example.com/?book=b_russ", html)
+
+    def test_zotero_api_sync_open_and_push_note(self):
+        from folio.db import set_setting
+
+        set_setting("zotero_api_key", "test_zot_key_12345")
+        set_setting("zotero_user_id", "2914940")
+
+        fake_zotero_items = [
+            {
+                "key": "ZOTRUSS1",
+                "version": 120,
+                "data": {
+                    "itemType": "book",
+                    "title": "Working Nature",
+                    "creators": [{"creatorType": "author", "firstName": "Daniela", "lastName": "Russ"}],
+                    "date": "2026",
+                    "publisher": "Verso Books",
+                    "tags": [{"tag": "energy-history"}, {"tag": "political-economy"}],
+                },
+            }
+        ]
+
+        # 1. Sync Zotero tags into Folio
+        with patch("folio.zotero._fetch_zotero_items_paginated", return_value=(fake_zotero_items, "120")):
+            sync_resp = self.client.post("/api/zotero/sync")
+        self.assertEqual(sync_resp.status_code, 200)
+        sdata = sync_resp.json()
+        self.assertTrue(sdata["ok"])
+        self.assertEqual(sdata["matched_books"], 1)
+        self.assertEqual(sdata["newly_linked"], 1)
+
+        # Verify zotero_key and zotero_tags show up in /api/books
+        books_resp = self.client.get("/api/books")
+        russ_book = next(b for b in books_resp.json()["books"] if b["id"] == "b_russ")
+        self.assertEqual(russ_book["zotero_key"], "ZOTRUSS1")
+        self.assertEqual(russ_book["zotero_tags"], ["energy-history", "political-economy"])
+
+        # 2. Open item from Zotero deep link (?zotero_key=ZOTRUSS1)
+        open_resp = self.client.post("/api/zotero/open/ZOTRUSS1")
+        self.assertEqual(open_resp.status_code, 200)
+        odata = open_resp.json()
+        self.assertEqual(odata["book_id"], "b_russ")
+        self.assertTrue(odata["matched"])
+
+        # 3. Push living reading note to Zotero via Web API
+        with patch("folio.zotero._upsert_note_via_web_api", return_value=("NOTEKEY9", "created")) as mock_upsert:
+            push_resp = self.client.post("/api/books/b_russ/sync-zotero")
+        self.assertEqual(push_resp.status_code, 200)
+        pdata = push_resp.json()
+        self.assertTrue(pdata["ok"])
+        self.assertEqual(pdata["note_key"], "NOTEKEY9")
+        self.assertEqual(pdata["action"], "created")
+        self.assertEqual(pdata["transport"], "web_api")
+        mock_upsert.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

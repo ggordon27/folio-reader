@@ -330,6 +330,11 @@ def init_db():
                 ("doi", "TEXT DEFAULT ''"),
                 ("isbn", "TEXT DEFAULT ''"),
                 ("page_offset", "INTEGER DEFAULT 0"),
+                ("zotero_key", "TEXT DEFAULT ''"),
+                ("zotero_tags", "TEXT DEFAULT '[]'"),
+                ("zotero_note_key", "TEXT DEFAULT ''"),
+                ("zotero_synced_at", "TEXT DEFAULT ''"),
+                ("local_path", "TEXT DEFAULT ''"),
             ):
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE books ADD COLUMN {col_name} {col_def}")
@@ -442,6 +447,7 @@ def init_db():
                 CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id);
                 CREATE INDEX IF NOT EXISTS idx_books_opened ON books(last_opened_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_books_downloaded ON books(downloaded);
+                CREATE INDEX IF NOT EXISTS idx_books_zotero_key ON books(zotero_key);
                 """
             )
 

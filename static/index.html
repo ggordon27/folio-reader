@@ -11,7 +11,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <title>Folio — Google Drive EPUB & PDF Reader & Gemini Companion</title>
   <link rel="stylesheet" href="/vendor/pdf_viewer.min.css" />
-  <link rel="stylesheet" href="/styles.css?v=18" />
+  <link rel="stylesheet" href="/styles.css?v=19" />
 </head>
 <body>
   <!-- TOP HEADER BAR -->
@@ -102,6 +102,12 @@
           <div id="exportMenuPopover" class="toolbar-popover hidden" style="min-width: 210px;">
             <button id="btnSyncDrive" class="menu-item-btn" title="Save highlights &amp; notes to Google Drive alongside the EPUB">
               ☁️ <span id="syncDriveLabel">Sync to Drive</span>
+            </button>
+            <button id="btnSyncZotero" class="menu-item-btn" title="Create or update a living reading-notes child note on the matching Zotero item">
+              📚 <span id="syncZoteroLabel">Sync Notes to Zotero</span>
+            </button>
+            <button id="btnOpenInZotero" class="menu-item-btn hidden" title="Select this item in Zotero Desktop">
+              ↗ Open Item in Zotero
             </button>
             <button id="btnPinOffline" class="menu-item-btn" title="Cache this book locally so it opens and accepts highlights completely offline">
               📌 <span id="pinOfflineLabel">Pin for Offline</span>
@@ -198,8 +204,8 @@
         <select id="libraryFolderSelect" class="select-compact" style="height: 33px; padding: 0 10px; max-width: 210px;">
           <option value="">All Drive Folders</option>
         </select>
-        <select id="libraryTagSelect" class="select-compact" style="height: 33px; padding: 0 10px; max-width: 170px;">
-          <option value="">All Collections</option>
+        <select id="libraryTagSelect" class="select-compact" style="height: 33px; padding: 0 10px; max-width: 195px;">
+          <option value="">All Tags &amp; Collections</option>
         </select>
         <select id="librarySortSelect" class="select-compact" style="height: 33px; padding: 0 10px; max-width: 165px;" title="Sort Library">
           <option value="recent">Sort: Recently Opened</option>
@@ -217,6 +223,9 @@
         </div>
         <button id="btnToggleGlobalSearch" class="btn btn-secondary" title="Search full text of cached books and all saved highlights">
           🔍 Search Inside Books
+        </button>
+        <button id="btnSyncZoteroLibrary" class="btn btn-secondary" title="Link books to Zotero and import Zotero item tags">
+          📚 Sync Zotero
         </button>
         <button id="btnRefreshLibrary" class="btn btn-primary">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -651,6 +660,34 @@
           </button>
         </div>
         <div class="form-group">
+          <label>Zotero Integration (Tags, Notes &amp; Deep Links)</label>
+          <div class="drive-status-box" style="margin-bottom:8px;">
+            <span id="zoteroStatusDot" class="status-dot"></span>
+            <span id="zoteroStatusText">Not connected</span>
+          </div>
+          <div style="display:flex; gap:6px; margin-bottom:6px;">
+            <input type="password" id="inputZoteroApiKey" placeholder="Zotero API Key (with Library + Write access)" autocomplete="off" style="flex:1;" />
+            <button type="button" id="btnTestZoteroKey" class="btn btn-secondary btn-sm">Test Key</button>
+          </div>
+          <input type="text" id="inputZoteroUserId" placeholder="Zotero numeric User ID (auto-filled when you click Test Key)" style="margin-bottom:8px;" />
+          <div id="zoteroTestResult" class="form-help hidden" style="margin-bottom:8px;"></div>
+          <label style="display:flex; align-items:center; gap:8px; font-weight:400; font-size:13px; margin-bottom:8px; cursor:pointer;">
+            <input type="checkbox" id="chkZoteroAutoSync" checked style="width:auto;" />
+            Auto-sync reading notes to Zotero when highlights change
+          </label>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:6px;">
+            <button type="button" id="btnSettingsSyncZotero" class="btn btn-secondary btn-sm">
+              📚 Sync Zotero Tags
+            </button>
+            <button type="button" id="btnSettingsFullSyncZotero" class="btn btn-ghost btn-sm" title="Re-scan entire Zotero library instead of incremental changes">
+              Full Rescan
+            </button>
+          </div>
+          <p class="form-help">
+            Create a key at <a href="https://www.zotero.org/settings/keys/new" target="_blank" rel="noopener">zotero.org/settings/keys/new</a> with <strong>Allow library access</strong> and <strong>Allow write access</strong> checked, then click <strong>Test Key</strong>.
+          </p>
+        </div>
+        <div class="form-group">
           <label for="inputFolioPasscode">App Passcode (optional lock for cloud access)</label>
           <input type="password" id="inputFolioPasscode" placeholder="Leave blank for no passcode (or set FOLIO_PASSCODE env var)" autocomplete="off" />
         </div>
@@ -938,6 +975,6 @@
   <script src="/vendor/pdf.min.js"></script>
   <script src="/offline.js?v=17"></script>
   <script src="/pdf_viewer.js?v=17"></script>
-  <script src="/app.js?v=18"></script>
+  <script src="/app.js?v=19"></script>
 </body>
 </html>

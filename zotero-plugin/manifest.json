@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Folio Bridge",
+  "version": "1.0.0",
+  "description": "Open Zotero items directly in Folio and optionally accept local reading-note updates.",
+  "author": "Folio",
+  "applications": {
+    "zotero": {
+      "id": "folio-bridge@folio.local",
+      "strict_min_version": "7.0",
+      "strict_max_version": "11.*"
+    }
+  }
+}

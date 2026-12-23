@@ -668,7 +668,8 @@ def search_all_books_and_notes(
         book_where = []
         book_params: list = []
         if tag_f:
-            book_where.append("COALESCE(b.tags, '[]') LIKE ?")
+            book_where.append("(COALESCE(b.tags, '[]') LIKE ? OR COALESCE(b.zotero_tags, '[]') LIKE ?)")
+            book_params.append(f'%"{tag_f}"%')
             book_params.append(f'%"{tag_f}"%')
         if author_f:
             book_where.append("LOWER(COALESCE(b.author, '')) LIKE ?")

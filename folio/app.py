@@ -77,6 +77,17 @@ from .export import (
 )
 from .gemini import call_gemini_interactions_api, stream_gemini_interactions_api
 from .pdf_reader import lookup_crossref_doi
+from .zotero import (
+    get_zotero_status,
+    get_zotero_sync_progress,
+    link_book_to_zotero,
+    resolve_or_import_zotero_item,
+    search_zotero_items,
+    start_zotero_sync_background,
+    sync_notes_to_zotero,
+    sync_zotero_library,
+    verify_zotero_api_key,
+)
 
 
 @asynccontextmanager
@@ -386,6 +397,7 @@ def api_status():
         "gemini_configured": bool(api_key),
         "gemini_key_masked": (api_key[:4] + "..." + api_key[-4:]) if len(api_key) > 8 else ("Configured" if api_key else ""),
         "gemini_model": model,
+        "zotero": get_zotero_status(),
     }
 
 
@@ -400,6 +412,18 @@ def api_settings(request: Request, body: Optional[Dict[str, Any]] = Body(default
         set_setting("google_client_id", str(data["google_client_id"]).strip())
     if "google_client_secret" in data and str(data["google_client_secret"]).strip():
         set_setting("google_client_secret", str(data["google_client_secret"]).strip())
+    if "zotero_user_id" in data:
+        set_setting("zotero_user_id", str(data["zotero_user_id"]).strip())
+    if "zotero_api_key" in data:
+        z_key = str(data["zotero_api_key"]).strip()
+        set_setting("zotero_api_key", z_key)
+        if z_key and not str(data.get("zotero_user_id") or "").strip():
+            try:
+                verify_zotero_api_key(z_key, save_user_id=True)
+            except Exception:
+                pass
+    if "zotero_auto_sync" in data:
+        set_setting("zotero_auto_sync", "1" if data["zotero_auto_sync"] else "0")
 
     new_cookie = None
     if "folio_passcode" in data and not os.environ.get("FOLIO_PASSCODE", "").strip():
@@ -417,6 +441,7 @@ def api_settings(request: Request, body: Optional[Dict[str, Any]] = Body(default
             "gemini_model": get_setting("gemini_model", "gemini-4-helium"),
             "drive_oauth_connected": has_drive_oauth(),
             "passcode_enabled": bool(get_active_passcode()),
+            "zotero": get_zotero_status(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -575,6 +600,11 @@ def api_get_book(book_id: str):
         book["tags"] = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags)
     except Exception:
         book["tags"] = []
+    raw_ztags = book.get("zotero_tags") or "[]"
+    try:
+        book["zotero_tags"] = json.loads(raw_ztags) if isinstance(raw_ztags, str) else list(raw_ztags)
+    except Exception:
+        book["zotero_tags"] = []
     book["annotations"] = anns
     book["chats"] = chats
     book["bookmarks"] = bookmarks
@@ -821,6 +851,81 @@ def api_delete_annotation(book_id: str, ann_id: str):
 def api_sync_drive(book_id: str):
     book_id = _require_valid_book_id(book_id)
     return sync_annotations_to_drive(book_id)
+
+
+# --- Zotero Integration ---
+
+
+@app.get("/api/zotero/status")
+def api_zotero_status():
+    return JSONResponse(get_zotero_status(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/zotero/test")
+def api_zotero_test(body: Optional[Dict[str, Any]] = Body(default=None)):
+    data = body or {}
+    key = str(data.get("api_key") or "").strip() or get_setting("zotero_api_key", "").strip() or os.environ.get("ZOTERO_API_KEY", "").strip()
+    try:
+        res = verify_zotero_api_key(key, save_user_id=True)
+        if data.get("api_key") and str(data["api_key"]).strip():
+            set_setting("zotero_api_key", str(data["api_key"]).strip())
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/zotero/sync")
+def api_zotero_sync(full: bool = Query(False), background: bool = Query(False)):
+    try:
+        if background:
+            return JSONResponse(start_zotero_sync_background(full_sync=full), headers={"Cache-Control": "no-store"})
+        return JSONResponse(sync_zotero_library(full_sync=full), headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.get("/api/zotero/sync/status")
+def api_zotero_sync_status():
+    return JSONResponse(get_zotero_sync_progress(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/zotero/search")
+def api_zotero_search(q: str = Query(""), limit: int = Query(20)):
+    try:
+        return JSONResponse({"items": search_zotero_items(q, limit=limit)}, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.post("/api/zotero/open/{zotero_key}")
+def api_zotero_open(zotero_key: str):
+    try:
+        return JSONResponse(resolve_or_import_zotero_item(zotero_key), headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.post("/api/books/{book_id}/sync-zotero")
+def api_sync_book_zotero(book_id: str, request: Request):
+    book_id = _require_valid_book_id(book_id)
+    try:
+        return JSONResponse(
+            sync_notes_to_zotero(book_id, folio_base_url=_base_url(request)),
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.post("/api/books/{book_id}/link-zotero")
+def api_link_book_zotero(book_id: str, body: Optional[Dict[str, Any]] = Body(default=None)):
+    book_id = _require_valid_book_id(book_id)
+    data = body or {}
+    zkey = str(data.get("zotero_key") or "").strip()
+    try:
+        return JSONResponse(link_book_to_zotero(book_id, zkey), headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 # --- Exports ---

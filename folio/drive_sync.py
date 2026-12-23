@@ -536,7 +536,7 @@ def export_notes_to_gdoc(book_id: str) -> dict:
 
 
 def schedule_book_auto_sync(book_id: str, delay_seconds: float = 15.0):
-    """Debounces background Drive sync shortly after any annotation create/update/delete."""
+    """Debounces background Drive & Zotero note sync shortly after any annotation create/update/delete."""
     def _run():
         with _AUTO_SYNC_LOCK:
             _AUTO_SYNC_TIMERS.pop(book_id, None)
@@ -544,6 +544,20 @@ def schedule_book_auto_sync(book_id: str, delay_seconds: float = 15.0):
             sync_annotations_to_drive(book_id)
         except Exception as exc:
             print(f"Auto-sync warning ({book_id}): {exc}", flush=True)
+        try:
+            from .zotero import is_zotero_auto_sync_enabled, sync_notes_to_zotero
+
+            if is_zotero_auto_sync_enabled():
+                conn = get_db()
+                try:
+                    row = conn.execute("SELECT zotero_key FROM books WHERE id = ?", (book_id,)).fetchone()
+                    has_zkey = bool(row and (row["zotero_key"] or "").strip())
+                finally:
+                    conn.close()
+                if has_zkey:
+                    sync_notes_to_zotero(book_id)
+        except Exception as exc:
+            print(f"Zotero auto-sync warning ({book_id}): {exc}", flush=True)
 
     with _AUTO_SYNC_LOCK:
         prev = _AUTO_SYNC_TIMERS.get(book_id)
